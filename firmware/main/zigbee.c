@@ -53,7 +53,7 @@ static const char *TAG = "zigbee";
 #define MAX_CHILDREN                 10
 #define ESP_ZB_PRIMARY_CHANNEL_MASK  ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK   /* canali 11-26: si associa al coordinatore su qualunque canale (come ConsoleZ906) */
 
-#define ESP_MANUFACTURER_NAME  "\x09""Handmade!"
+#define ESP_MANUFACTURER_NAME  "\x0A""Scavenrage"
 #define ESP_MODEL_IDENTIFIER   "\x0E""AlthermaBridge"
 
 #define ESP_ZB_ZR_CONFIG() {                                        \

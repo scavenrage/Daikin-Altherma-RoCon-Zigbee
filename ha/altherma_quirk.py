@@ -1,4 +1,4 @@
-"""Handmade! AlthermaBridge (Daikin Altherma via bus CAN RoCon): nomi e classi delle entità.
+"""Scavenrage AlthermaBridge (Daikin Altherma via bus CAN RoCon): nomi e classi delle entità.
 
 Firmware: firmware/main/zigbee.c. Analog Output / Analog Input / Binary Input prendono il nome
 dall'attributo description; i sensori di temperatura (cluster Temperature Measurement) non
@@ -51,7 +51,7 @@ def _counter(builder, endpoint_id, device_class, key, name):
     )
 
 
-builder = QuirkBuilder("Handmade!", "AlthermaBridge")
+builder = QuirkBuilder("Scavenrage", "AlthermaBridge")
 
 # Temperature (EP5 acqua calda, EP12-16 riscaldamento ed esterna RoCon)
 builder = _name_temperature(builder, 5, "dhw_temperature", "Temperatura acqua calda")

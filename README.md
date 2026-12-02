@@ -133,7 +133,7 @@ Header H1 (4 pins): 1 TX, 2 RX, 3 GND, 4 3.3 V — UART0 serial console.
 
 ## Zigbee endpoints (ZHA)
 
-Manufacturer `Handmade!`, model `AlthermaBridge`, router. Joins a network on any channel (11–26).
+Manufacturer `Scavenrage`, model `AlthermaBridge`, router. Joins a network on any channel (11–26).
 
 | EP | Cluster | RoCon parameter | Home Assistant |
 |---|---|---|---|

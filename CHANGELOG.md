@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## 2026-12-02
+
+- **Changed:** Zigbee manufacturer name `Scavenrage` instead of `Handmade!` (the quirk matches
+  the new name). Update the quirk in Home Assistant, flash, then remove and add the device
+  again in ZHA so that the new name is read and the quirk applies
+- Binaries rebuilt from this source
+
+---
+
 ## 2026-11-30
 
 - **New entities (read-only, EP34–37):** heat produced by the backup heater for heating
