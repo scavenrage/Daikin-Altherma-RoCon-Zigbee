@@ -12,11 +12,15 @@ clock in sync with Home Assistant.
 
 - **Reads 106 RoCon parameters** in a round-robin poll over CAN (one request every 250 ms).
 - **Exposed to Home Assistant**: DHW tank temperature, water pressure, error code, operating
-  mode (DHW / heating / cooling / defrost).
+  mode (DHW / heating / cooling / defrost), flow / return / target flow temperatures, RoCon
+  outdoor temperature, flow rate, pump speed, compressor and pump status, compressor hours,
+  produced energy (heating, DHW, total), backup-heater energy (heating, DHW),
+  DHW hysteresis, heating curve slope, mixer-circuit flow offset, room temperature set value,
+  heating limit.
 - **Writable from Home Assistant**: "1x hot water" (one-shot DHW boost) and the three DHW
   setpoints (35–70 °C, 0.5 °C steps).
 - **Clock sync**: reads the local time from the Zigbee coordinator (DST included) at start-up
-  and every day at 03:30, and corrects the RoCon date and time when they differ by more than
+  and every day at 20:00, and corrects the RoCon date and time when they differ by more than
   2 minutes. Writing the RoCon clock is not documented by the projects listed in
   [Credits](#credits): the commands were captured on the bus while setting the clock from the panel.
 - **Maintenance switches** in Home Assistant: firmware update over Bluetooth, serial download
@@ -34,7 +38,7 @@ clock in sync with Home Assistant.
 | `firmware/tools/gen_rocon_table.py` | Generates `rocon_table.h` from the parameter list of the Trunks1982 project |
 | `tools/` | Web pages for Bluetooth update and Bluetooth log (`ble_update.html`, `ble_log.html`) |
 | `ha/` | ZHA quirk (`altherma_quirk.py`) and Home Assistant screenshot |
-| `hardware/` | EasyEDA Pro schematic and PCB (`.epro2`), schematic and PCB images |
+| `hardware/` | EasyEDA Pro schematic and PCB (`.epro2`), schematic and PCB images, photos of the assembled and installed board |
 | `binaries/` | Ready-to-flash firmware (see [Flashing without ESP-IDF](#flashing-without-esp-idf)) |
 | `CHANGELOG.md` | Changes between published versions |
 
@@ -42,9 +46,9 @@ clock in sync with Home Assistant.
 
 ![Schematic](hardware/Schematic.png)
 
-| PCB |
-|---|
-| ![PCB](hardware/PCB.webp) |
+| PCB | Assembled board | Running (LED on) |
+|---|---|---|
+| ![PCB](hardware/PCB.webp) | ![Assembled board](hardware/Board.jpg) | ![Board running](hardware/Board_LED.jpg) |
 
 The design files `hardware/Schematic.epro2` and `hardware/PCB.epro2` are **EasyEDA Pro** projects:
 open them with EasyEDA Pro (desktop app or the web editor at [pro.easyeda.com](https://pro.easyeda.com)).
@@ -62,6 +66,8 @@ The bridge plugs into connector **J13** of the RoCon BM1 board, which carries th
 U5 mates with the original J13 connector **rotated by 180°**. Inside the heat pump the
 connectors face so that their cables leave towards the inside of the unit; turned the other
 way round, the plug still fits, and the PCB sits right in front of the connector, out of the way.
+
+![Bridge mounted on J13 of the RoCon BM1 board](hardware/Installed_J13.jpg)
 
 ### Connector to the RoCon — U5 (DB301V-5.0-4P)
 
@@ -142,27 +148,78 @@ Manufacturer `Handmade!`, model `AlthermaBridge`, router. Joins a network on any
 | 9 | Binary Input | `mode_of_operating` = 1 | Heating active |
 | 10 | Binary Input | `mode_of_operating` = 2 | Cooling active |
 | 11 | Binary Input | `mode_of_operating` = 3 | Defrost active |
+| 12 | Temperature Measurement | `tv` | Heating flow temperature |
+| 13 | Temperature Measurement | `tr` | Heating return temperature |
+| 14 | Temperature Measurement | `tvbh` | Flow temperature after the backup heater |
+| 15 | Temperature Measurement | `target_supply_temperature` | Target flow temperature requested now (see below) |
+| 16 | Temperature Measurement | `temperature_outside` | Outdoor temperature seen by the RoCon |
+| 17 | Analog Input | `flow_rate` | Flow rate (L/min; the RoCon gives l/h, the firmware divides by 60) |
+| 18 | Analog Input | `circulation_pump` | Circulation pump speed (%) |
+| 19 | Binary Input | `status_kompressor` | Compressor running |
 | 20 | On/Off | — | BLE (maintenance) |
 | 21 | On/Off | — | PROG (maintenance) |
 | 22 | On/Off | — | RESCRED (maintenance) |
 | 23 | On/Off | — | LOG (maintenance) |
+| 24 | Binary Input | `status_kesselpumpe` | Heating pump running |
+| 25 | Analog Input | `runtime_compressor` | Compressor running hours (h) |
+| 26 | Analog Input | `qch` | Energy produced for heating (kWh) |
+| 27 | Analog Input | `qdhw` | Energy produced for DHW (kWh) |
+| 28 | Analog Input | `total_energy_produced` | Total heat produced by the heat pump (kWh), see below |
+| 29 | Analog Input | `operating_mode` | Selected operating mode, as a code (see below) |
+| 30 | Analog Input | `hp_hyst_tdhw` | DHW hysteresis (K) |
+| 31 | Analog Input | `heating_curve` | Heating curve slope |
+| 32 | Analog Input | `supply_temperature_adjustment_heating` | "Slope Offset": flow raise for a mixer circuit (K), see below |
+| 34 | Analog Input | `ehs_for_ch` | Heat produced by the backup heater for heating (kWh) |
+| 35 | Analog Input | `qboh` | Heat produced by the backup heater for DHW (kWh) |
+| 36 | Analog Input | `target_room1_temperature` | Room temperature set value (°C): shifts the heating curve |
+| 37 | Analog Input | `heating_limit_day` | Heating limit, day (°C): summer switch-off |
 
 EP1 also has a **Time** cluster client, used to read the local time from the coordinator for
-the clock sync. The names of EP2–11 come from the ZCL `description` attribute; the quirk in
-`ha/` names the maintenance switches EP20–23.
+the clock sync. Analog Output, Analog Input and Binary Input entities take their name from the
+ZCL `description` attribute; the temperature sensors have none, so the quirk in `ha/` names
+them, together with the maintenance switches EP20–23. EP12–19, EP24–32 and EP34–37 are
+read-only. EP33 is not used: `total_electrical_energy` was tried and removed, because on the
+author's unit it always reads 32768 (0x8000, value not provided); a COP needs an external meter.
+
+`operating_mode` codes (from the Trunks1982 table): 1 standby, 3 heating, 4 reduced,
+5 summer, 11 automatic 1, 12 automatic 2, 17 cooling. Units and dividers of all values come from
+the same table; on some units a counter may read a "not available" value (for example −40.0 °C
+for an absent probe).
+
+`target_supply_temperature` is the flow temperature the RoCon requests at that moment, so it
+follows what the heat pump is doing (seen in Home Assistant on 26–27/11): 0 °C with no demand,
+the heating curve value while heating (27–29 °C at 0–2 °C outdoor, slope 0.40), 40 °C during a
+defrost, the DHW target during a DHW cycle (40.5 / 48 °C).
+
+`total_energy_produced` is QWP in the RoCon manual (p. 51, "total amount of heat in the heat
+pump"). It grows by the same amount as `qch` + `qdhw` (26/11 17:01 → 27/11 07:27: +26 kWh =
++18 + 8), but it counts from a reset whose cause is not known, so it is lower than the sum of
+the two counters. The quirk marks it as an increasing total, so a reset does not spoil the
+long-term statistics.
+
+Checked in the RoCon installer manual (FA ROTEX RoCon HP 01/2016):
+- **`supply_temperature_adjustment_heating` is the "Slope Offset"** (p. 54): the increase of the
+  heat pump flow target compared to the flow temperature requested by a *mixer* circuit
+  (RoCon M1), 0.0–50.0 K, factory 5.0 K. It is **not** a parallel shift of the heating curve of
+  the direct circuit.
+- **The heating curve** (p. 22–23, fig. 3-15) depends on the outdoor temperature, the slope
+  (`Heat-Slope`, 0.0–3.0, factory 0.5; suggested 0.5–0.9 for underfloor heating) and the
+  **room temperature set value**: changing the room setpoint shifts the curve in parallel. The
+  automatic parallel shift from the measured room temperature (`Room Influence`) needs the
+  RoCon U1 room station.
 
 The three DHW setpoints are the three switching cycles of the RoCon DHW time program.
 
 ### Exposed entities vs. what the RoCon offers
 
-The entities above are **only a small part** of what is available: they are the ones I use
-myself, mostly for domestic hot water.
+The entities above are **only part** of what is available: the ones useful to follow domestic
+hot water and heating.
 
 - **Already read, not exposed.** The firmware polls all **106 parameters** of the table
-  (a full cycle takes about 27 s) and decodes every reply, but only 11 are sent to Home
-  Assistant. The others include outdoor temperature, flow and return temperatures, flow rate,
-  compressor and pump status, energy counters and runtimes, heating curve, heating and
-  cooling limits, quiet mode, smart grid, backup heater settings. The full list is in
+  (a full cycle takes about 27 s) and decodes every reply, but only 29 are sent to Home
+  Assistant. The others include the night heating limit and the cooling limits, quiet mode,
+  smart grid, backup heater settings, legionella protection, room setpoints 2 and 3 of the
+  automatic modes. The full list is in
   `firmware/main/rocon_table.h`.
 - **Adding one** means a line in the `s_map` table and an endpoint in `create_endpoints()`
   (`firmware/main/zigbee.c`). To make it writable it must also be added to
@@ -184,10 +241,12 @@ can change a setting on the panel and see which frame it sends.
 
 ### ZHA quirk
 
-`ha/altherma_quirk.py` gives the names BLE, PROG, RESCRED and LOG to EP20–23. Copy it into
-your custom quirks folder (`zha: custom_quirks_path:` in `configuration.yaml`) and restart
-Home Assistant. Without the quirk the device works the same; the four switches only have
-generic names.
+`ha/altherma_quirk.py` names the temperature sensors (EP5, EP12–16) and the maintenance
+switches BLE, PROG, RESCRED and LOG (EP20–23), and marks the compressor hours and the energy
+counters (EP25–28) as increasing totals, so they can be used in long-term statistics and in
+the Energy dashboard. Copy it into your custom quirks folder (`zha: custom_quirks_path:` in
+`configuration.yaml`) and restart Home Assistant. Without the quirk the device works the same;
+those entities only have generic names and plain measurement statistics.
 
 ## Maintenance switches
 
@@ -311,9 +370,15 @@ Assistant, or hold BOOT (GPIO9) while pressing RESET.
 ## Pairing with Home Assistant (ZHA)
 
 1. In ZHA choose **Add device** (permit join).
-2. Power the bridge: when it is not in a network it searches automatically (LED double blink);
-   once joined and the coordinator answers, the LED blinks once every 5 s.
-3. Optional: install the quirk from `ha/` to name the maintenance switches.
+2. Power the bridge: Zigbee starts after the first full round of CAN readings (about 27 s,
+   at most 60 s if the bus does not answer), so that Home Assistant gets real values from the
+   start. When it is not in a network it then searches automatically (LED double blink); once
+   joined and the coordinator answers, the LED blinks once every 5 s.
+3. Optional: install the quirk from `ha/` to name the temperature sensors and the maintenance
+   switches.
+
+After a firmware update that adds endpoints, ZHA does not see the new endpoints with
+**Reconfigure**: the device must be removed and added again.
 
 Factory reset (leave the Zigbee network): hold BOOT (GPIO9) for 5 seconds, or use the
 **RESCRED** switch.
@@ -332,12 +397,20 @@ data is migrated once at the first start with `esp_zigbee_nvram_migrate()`.
   cycle repeats until it is back: the bridge never needs to be paired again because of it.
 - **Steering failures**: after 10 consecutive failed steering attempts (about 5 minutes) only
   `phy_init` (RF calibration data) is erased and the bridge restarts; the credentials are kept.
+  A steering request refused by the stack is retried after 30 s and counted as a failure.
+- **Not connected for too long**: if the bridge is not operational (network up and coordinator
+  answering) for more than 15 minutes, it enters deep sleep for 3 s and restarts keeping its
+  credentials. This covers states with no other way out.
 - **Unclean reset**: after a panic, watchdog, brownout or unplanned software reset the bridge
   enters deep sleep for 3 s before starting Zigbee, because on ESP32-H2 a software reset can
   leave the 802.15.4 radio degraded. Restarts requested by the user (BLE update, LOG switch,
   factory reset, serial `reset`) skip it.
 - **Zigbee watchdog**: if the Zigbee stack stops running its scheduled tasks for more than
-  3 minutes, the bridge enters deep sleep for 3 s.
+  3 minutes, or if one of the alarm chains stops (sending values every 2 s, keepalive every
+  60 s), the bridge enters deep sleep for 3 s and restarts keeping its credentials.
+- **No long Zigbee alarms**: the esp-zigbee-lib 2.x scheduler uses 32-bit timers, so no alarm
+  is longer than 5 minutes; longer waits (the daily clock check) are kept with the 64-bit
+  `esp_timer` and checked every 60 s.
 - The Zigbee credentials are erased **only** on request (BOOT held 5 s, RESCRED switch, BLE page)
   or when the stack reports the invalid short address 0xFFFF after steering.
 

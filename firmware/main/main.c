@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "nvs_flash.h"
 
 #include "ble_update.h"
@@ -38,11 +39,23 @@ static uint32_t s_rx_frames;
 static uint32_t s_rx_decoded;
 static uint32_t s_tx_frames;
 
+/* Zigbee parte solo dopo il primo giro completo di letture CAN (o dopo
+ * FIRST_CYCLE_TIMEOUT_MS se il bus non risponde): cosi' quando il bridge entra in
+ * rete e ZHA legge gli attributi, i valori sono gia' quelli veri e non 0 / off. */
+#define FIRST_CYCLE_TIMEOUT_MS  60000
+static SemaphoreHandle_t s_first_cycle;
+
 static void handle_frame(const can_frame_t *f)
 {
     s_rx_frames++;
     const rocon_param_t *p = rocon_param_match(f->data, f->len);
     if (p == NULL || rocon_frame_is_request(p, f->data)) {
+        return;
+    }
+    /* Solo frame del nodo che risponde a questo parametro: sul bus ci sono anche
+     * pannello e altri nodi, e un loro frame con lo stesso indice veniva letto come
+     * valore (es. status_kompressor = 1 per 110 ms ogni 7 minuti, log del 27/11). */
+    if (f->id != rocon_param_reply_can_id(p)) {
         return;
     }
     float value;
@@ -164,9 +177,10 @@ static void log_status(void)
     can_bus_status_t s;
     can_bus_get_status(&s);
     ESP_LOGI(TAG, "CAN %s tx=%" PRIu32 " rx=%" PRIu32 " (decodificati %" PRIu32 ") err=%" PRIu32
-             " tx_failed=%" PRIu32 " | Zigbee %s report=%" PRIu32,
+             " tx_failed=%" PRIu32 " | Zigbee %s report=%" PRIu32 " | heap %" PRIu32 " (min %" PRIu32 ")",
              state_name[s.state], s_tx_frames, s_rx_frames, s_rx_decoded, s.bus_errors,
-             s.tx_failed, zigbee_is_ready() ? "OK" : "non connesso", zigbee_reports_sent());
+             s.tx_failed, zigbee_is_ready() ? "OK" : "non connesso", zigbee_reports_sent(),
+             (uint32_t)esp_get_free_heap_size(), (uint32_t)esp_get_minimum_free_heap_size());
 }
 
 static void rocon_task(void *pv)
@@ -204,6 +218,10 @@ static void rocon_task(void *pv)
         if (!SNIFF_MODE_ENABLED && bus_ok && now - last_poll >= ROCON_POLL_PERIOD_MS) {
             send_read_request(next);
             next = (next + 1) % count;
+            if (next == 0 && s_first_cycle != NULL) {
+                /* inizio del secondo giro: le risposte del primo sono arrivate */
+                xSemaphoreGive(s_first_cycle);
+            }
             last_poll = now;
         }
 
@@ -288,7 +306,19 @@ void app_main(void)
         return;
     }
 
-    zigbee_start();
-
+    s_first_cycle = xSemaphoreCreateBinary();
     xTaskCreate(rocon_task, "rocon_task", 4096, NULL, 5, NULL);
+
+    /* Modalita' ascolto: nessuna interrogazione, quindi nessun giro da aspettare. */
+    if (!SNIFF_MODE_ENABLED) {
+        int64_t t0 = now_ms();
+        if (xSemaphoreTake(s_first_cycle, pdMS_TO_TICKS(FIRST_CYCLE_TIMEOUT_MS)) == pdTRUE) {
+            ESP_LOGI(TAG, "Primo giro di letture completato in %lld s - avvio Zigbee",
+                     (long long)((now_ms() - t0) / 1000));
+        } else {
+            ESP_LOGW(TAG, "Primo giro di letture non completato in %d s - avvio Zigbee comunque",
+                     FIRST_CYCLE_TIMEOUT_MS / 1000);
+        }
+    }
+    zigbee_start();
 }

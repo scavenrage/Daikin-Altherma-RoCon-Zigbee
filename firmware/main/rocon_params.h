@@ -53,6 +53,14 @@ const rocon_param_t *rocon_param_match(const uint8_t *data, uint8_t len);
  */
 bool rocon_frame_is_request(const rocon_param_t *p, const uint8_t *data);
 
+/**
+ * ID CAN del nodo che risponde alle richieste di questo parametro:
+ * 0x180 per i comandi 31.., 0x300 per 61.., 0x500 per A1.. (il nibble alto
+ * del primo byte della richiesta e' l'ID del destinatario diviso 8). Valori
+ * verificati con i "can_id" del progetto Trunks1982 (default 0x180).
+ */
+uint32_t rocon_param_reply_can_id(const rocon_param_t *p);
+
 /** Estrae il valore da un frame di risposta. false se il frame e' troppo corto. */
 bool rocon_param_decode(const rocon_param_t *p, const uint8_t *data, uint8_t len, float *value);
 

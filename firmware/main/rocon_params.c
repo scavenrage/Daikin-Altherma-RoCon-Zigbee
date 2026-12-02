@@ -79,6 +79,11 @@ bool rocon_frame_is_request(const rocon_param_t *p, const uint8_t *data)
     return data[0] == p->cmd[0] || data[0] == ROCON_WRITE_OPCODE;
 }
 
+uint32_t rocon_param_reply_can_id(const rocon_param_t *p)
+{
+    return (uint32_t)(p->cmd[0] & 0xF0) << 3;
+}
+
 bool rocon_param_decode(const rocon_param_t *p, const uint8_t *data, uint8_t len, float *value)
 {
     if (p->data_offset + p->data_size > len) {

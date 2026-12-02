@@ -12,6 +12,9 @@ firmware/sdkconfig.old
 # Development notes / AI session transcripts (private)
 chat-claude-code/
 
+# Original phone photos (contain GPS metadata); the repo uses the resized copies in hardware/
+hardware/foto/
+
 # Editor/IDE
 .vscode/
 .idea/

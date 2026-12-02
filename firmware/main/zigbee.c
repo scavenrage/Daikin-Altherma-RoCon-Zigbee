@@ -27,6 +27,7 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
 #include "esp_zigbee_core.h"
 #include "esp_zigbee_cluster.h"
 #include "ha/esp_zigbee_ha_standard.h"
@@ -76,6 +77,33 @@ static const char *TAG = "zigbee";
 #define EP_MODE_COOLING    10  /* Binary Input      -> mode_of_operating == 2         */
 #define EP_MODE_DEFROST    11  /* Binary Input      -> mode_of_operating == 3         */
 
+/* Monitoraggio (26/11/2026), sola lettura. EP20-23 sono gli interruttori virtuali. */
+#define EP_FLOW_TEMP       12  /* Temperature Meas. -> tv (mandata riscaldamento)     */
+#define EP_RETURN_TEMP     13  /* Temperature Meas. -> tr (ritorno)                   */
+#define EP_FLOW_BH_TEMP    14  /* Temperature Meas. -> tvbh (mandata dopo resistenza) */
+#define EP_TARGET_FLOW     15  /* Temperature Meas. -> target_supply_temperature      */
+#define EP_OUTSIDE_TEMP    16  /* Temperature Meas. -> temperature_outside (RoCon)    */
+#define EP_FLOW_RATE       17  /* Analog Input      -> flow_rate (RoCon l/h, inviato in L/min) */
+#define EP_CIRC_PUMP       18  /* Analog Input      -> circulation_pump (%)           */
+#define EP_COMPRESSOR      19  /* Binary Input      -> status_kompressor              */
+#define EP_HEATING_PUMP    24  /* Binary Input      -> status_kesselpumpe             */
+#define EP_RUNTIME_COMP    25  /* Analog Input      -> runtime_compressor (h)         */
+#define EP_ENERGY_CH       26  /* Analog Input      -> qch (kWh)                      */
+#define EP_ENERGY_DHW      27  /* Analog Input      -> qdhw (kWh)                     */
+#define EP_ENERGY_TOTAL    28  /* Analog Input      -> total_energy_produced (kWh)    */
+#define EP_OPERATING_MODE  29  /* Analog Input      -> operating_mode (codice)        */
+#define EP_DHW_HYST        30  /* Analog Input      -> hp_hyst_tdhw (K)               */
+#define EP_HEATING_CURVE   31  /* Analog Input      -> heating_curve                  */
+#define EP_FLOW_ADJUST     32  /* Analog Input      -> supply_temperature_adjustment_heating (K):
+                               * "Slope Offset" del manuale RoCon (pag. 54), rialzo della mandata
+                               * rispetto a un circuito MISCELATO, 0-50 K; non sposta la curva */
+/* Monitoraggio (30/11/2026), tutti in sola lettura. EP33 libero: total_electrical_energy
+ * provato il 30/11 e tolto, sull'unita' dell'autore vale sempre 32768 (0x8000, non fornito). */
+#define EP_ENERGY_BH_CH    34  /* Analog Input      -> ehs_for_ch (kWh, Qchhp)        */
+#define EP_ENERGY_BH_DHW   35  /* Analog Input      -> qboh (kWh)                     */
+#define EP_ROOM_SETPOINT   36  /* Analog Input      -> target_room1_temperature (°C)  */
+#define EP_HEATING_LIMIT   37  /* Analog Input      -> heating_limit_day (°C)         */
+
 /* Interruttori virtuali di manutenzione (On/Off), come EP10-13 di smart switch/Daikin */
 #define BLE_SWITCH_EP      20  /* riavvia in modalita' aggiornamento BLE              */
 #define PROG_SWITCH_EP     21  /* riavvia in modalita' programmazione (download)      */
@@ -88,6 +116,12 @@ static const char *TAG = "zigbee";
 #define BACNET_UNIT_DEGREES_CELSIUS  62
 #define BACNET_UNIT_BARS             55
 #define BACNET_UNIT_NO_UNITS         95  /* BACnet "no-units" (codice errore) */
+/* verificati in zha/application/platforms/number/bacnet.py (BACNET_UNITS_TO_HA_UNITS) */
+#define BACNET_UNIT_KILOWATT_HOURS   19
+#define BACNET_UNIT_HOURS            71
+#define BACNET_UNIT_PERCENT          98
+#define BACNET_UNIT_DELTA_KELVIN     121
+#define BACNET_UNIT_LITERS_PER_MINUTE 88
 
 /* Limiti dei setpoint ACS esposti a HA */
 #define DHW_SETPOINT_MIN   35.0f
@@ -146,6 +180,8 @@ typedef enum {
     K_FLOAT,    /* present_value Analog Output/Input = valore RoCon    -> single */
     K_TEMP,     /* Temperature Measurement: gradi -> centesimi         -> int16  */
     K_MODE_IS,  /* Binary Input: present_value = (valore RoCon == arg) -> bool   */
+    K_BOOL,     /* Binary Input: present_value = (valore RoCon != 0)   -> bool   */
+    K_FLOAT_DIV,/* present_value = valore RoCon / arg (cambio unita')  -> single */
 } zb_kind_t;
 
 typedef struct {
@@ -190,6 +226,34 @@ static zb_mapping_t s_map[] = {
     MAP("mode_of_operating",              EP_MODE_HEATING,   ESP_ZB_ZCL_CLUSTER_ID_BINARY_INPUT,     ESP_ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID,  K_MODE_IS, 1),
     MAP("mode_of_operating",              EP_MODE_COOLING,   ESP_ZB_ZCL_CLUSTER_ID_BINARY_INPUT,     ESP_ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID,  K_MODE_IS, 2),
     MAP("mode_of_operating",              EP_MODE_DEFROST,   ESP_ZB_ZCL_CLUSTER_ID_BINARY_INPUT,     ESP_ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID,  K_MODE_IS, 3),
+    /* Monitoraggio (sola lettura). Unita' e divisori dalla tabella di Trunks1982.
+     * Temperature di mandata/ritorno/esterna: soglia 0,2 gradi per non riempire la rete
+     * di report a ogni giro (oscillano di continuo). */
+    MAP_DB("tv",                          EP_FLOW_TEMP,      ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,      K_TEMP,  0, 0.2f),
+    MAP_DB("tr",                          EP_RETURN_TEMP,    ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,      K_TEMP,  0, 0.2f),
+    MAP_DB("tvbh",                        EP_FLOW_BH_TEMP,   ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,      K_TEMP,  0, 0.2f),
+    MAP_DB("target_supply_temperature",   EP_TARGET_FLOW,    ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,      K_TEMP,  0, 0.2f),
+    MAP_DB("temperature_outside",         EP_OUTSIDE_TEMP,   ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,      K_TEMP,  0, 0.2f),
+    /* flow_rate: la RoCon lo da' in l/h; inviato in L/min (/60) perche' con l'unita' BACnet
+     * 136 (l/h) l'HA dell'autore mostrava "L/min" (visto il 02/12/2026); 88 = L/min. */
+    MAP_DB("flow_rate",                   EP_FLOW_RATE,      ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT_DIV, 60.0f, 0.3f),
+    MAP_DB("circulation_pump",            EP_CIRC_PUMP,      ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0, 2.0f),
+    MAP("status_kompressor",              EP_COMPRESSOR,     ESP_ZB_ZCL_CLUSTER_ID_BINARY_INPUT,     ESP_ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID,  K_BOOL,  0),
+    MAP("status_kesselpumpe",             EP_HEATING_PUMP,   ESP_ZB_ZCL_CLUSTER_ID_BINARY_INPUT,     ESP_ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID,  K_BOOL,  0),
+    MAP("runtime_compressor",             EP_RUNTIME_COMP,   ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("qch",                            EP_ENERGY_CH,      ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("qdhw",                           EP_ENERGY_DHW,     ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("total_energy_produced",          EP_ENERGY_TOTAL,   ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    /* operating_mode (Trunks1982): 1 standby, 3 riscaldamento, 4 riduzione,
+     * 5 estate, 0x11 (17) raffrescamento, 0x0B (11) automatico 1, 0x0C (12) automatico 2 */
+    MAP("operating_mode",                 EP_OPERATING_MODE, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("hp_hyst_tdhw",                   EP_DHW_HYST,       ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("heating_curve",                  EP_HEATING_CURVE,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("supply_temperature_adjustment_heating", EP_FLOW_ADJUST, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("ehs_for_ch",                     EP_ENERGY_BH_CH,   ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("qboh",                           EP_ENERGY_BH_DHW,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("target_room1_temperature",       EP_ROOM_SETPOINT,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("heating_limit_day",              EP_HEATING_LIMIT,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
 };
 #define MAP_COUNT (sizeof(s_map) / sizeof(s_map[0]))
 
@@ -216,8 +280,10 @@ void zigbee_notify_rocon_value(const char *name, float value)
         }
         float v;
         switch (m->kind) {
-        case K_ONOFF:   v = value != 0.0f ? 1.0f : 0.0f; break;
+        case K_ONOFF:
+        case K_BOOL:    v = value != 0.0f ? 1.0f : 0.0f; break;
         case K_MODE_IS: v = lroundf(value) == lroundf(m->arg) ? 1.0f : 0.0f; break;
+        case K_FLOAT_DIV: v = value / m->arg; break;   /* arg != 0, fisso in s_map */
         default:        v = value; break;
         }
         if (m->valid && m->min_change > 0.0f && fabsf(v - m->value) < m->min_change) {
@@ -321,7 +387,8 @@ static void push_dirty(void)
         esp_zb_zcl_status_t st;
         switch (m->kind) {
         case K_ONOFF:
-        case K_MODE_IS: {
+        case K_MODE_IS:
+        case K_BOOL: {
             uint8_t b = m->value != 0.0f ? 1 : 0;
             st = esp_zb_zcl_set_attribute_val(m->ep, m->cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, m->attr, &b, false);
             break;
@@ -350,9 +417,16 @@ static void push_dirty(void)
     }
 }
 
+/* Battiti delle catene di allarmi, controllati da zb_watchdog_task: se una catena
+ * smette di scattare (visto il 25-26/11/2026, allarmi persi nello scheduler) il
+ * watchdog riavvia il bridge invece di lasciare i dati fermi per ore. */
+static volatile TickType_t s_hb_attr_sync;   /* zb_attr_sync_cb, ogni 2 s, sempre */
+static volatile TickType_t s_hb_ping;        /* coordinator_ping_cb, ogni 60 s mentre s_zigbee_ready */
+
 static void zb_attr_sync_cb(uint8_t param)
 {
     (void)param;
+    s_hb_attr_sync = xTaskGetTickCount();
     if (zigbee_is_ready()) {
         push_dirty();
     }
@@ -362,18 +436,37 @@ static void zb_attr_sync_cb(uint8_t param)
 /* ── Ora da Home Assistant (cluster Time del coordinator) ─────────────────
  * zigpy registra sull'endpoint 1 del coordinator il cluster Time e risponde
  * a local_time (0x0007) con l'ora locale, ora legale inclusa, in secondi dal
- * 2000-01-01. Lettura all'avvio e poi ogni giorno alle TIME_SYNC_HOUR:MIN
- * (subito dopo l'eventuale cambio ora legale/solare). Stesso schema di
+ * 2000-01-01. Lettura all'avvio e poi ogni giorno alle TIME_SYNC_HOUR:MIN. Stesso schema di
  * ZigbeeEP::getTime() della libreria Arduino Zigbee di Espressif. */
-#define TIME_SYNC_HOUR          3
-#define TIME_SYNC_MINUTE        30
+/* Controllo giornaliero in serata (scelta dell'utente, 26/11/2026: non di notte).
+ * Nota: il cambio ora legale/solare avviene di notte; il giorno del cambio l'orologio
+ * RoCon viene corretto la sera (oppure subito, se il bridge si riavvia prima). */
+#define TIME_SYNC_HOUR          20
+#define TIME_SYNC_MINUTE        0
 #define TIME_REQ_TIMEOUT_MS     10000
 #define TIME_REQ_RETRY_MS       (5 * 60 * 1000)
 
-static bool s_time_req_pending;
-static bool s_time_sync_started;
+/* IMPORTANTE - durata massima degli allarmi Zigbee. Lo scheduler di esp-zigbee-lib 2.x
+ * lavora su timer a 32 bit (ezbee/platform/alarm.h: ritardo massimo 2^31-1). Fino al
+ * 25/11/2026 il controllo giornaliero dell'ora veniva programmato con un unico
+ * esp_zb_scheduler_alarm di molte ore: il timer andava in overflow, l'allarme scattava
+ * ogni ~71,6 min (2^32 us) invece che una volta al giorno, in piu' copie, e a quel punto
+ * smettevano di scattare gli altri allarmi (invio valori, keepalive, watchdog): dati
+ * fermi in HA per ore. Ora nessun allarme supera TIME_REQ_RETRY_MS (5 min): l'istante
+ * del prossimo controllo e' tenuto con esp_timer (64 bit, microsecondi, ~292.000 anni)
+ * e verificato ogni 60 s da time_sync_check(), chiamata da zb_wdt_feed_cb. */
+static bool    s_time_req_pending;
+static bool    s_time_sync_started;
+static int64_t s_time_next_us;   /* esp_timer del prossimo controllo, 0 = nessuno */
 
 static void time_request_cb(uint8_t param);
+
+/* Una sola catena alla volta: annulla l'eventuale richiesta gia' programmata. */
+static void schedule_time_request(uint32_t ms)
+{
+    esp_zb_scheduler_alarm_cancel(time_request_cb, 0);
+    esp_zb_scheduler_alarm(time_request_cb, 0, ms);
+}
 
 static void time_request_timeout_cb(uint8_t param)
 {
@@ -383,15 +476,27 @@ static void time_request_timeout_cb(uint8_t param)
     }
     s_time_req_pending = false;
     ESP_LOGW(TAG, "Ora da HA: nessuna risposta, riprovo tra %d min", TIME_REQ_RETRY_MS / 60000);
-    esp_zb_scheduler_alarm(time_request_cb, 0, TIME_REQ_RETRY_MS);
+    schedule_time_request(TIME_REQ_RETRY_MS);
+}
+
+/* Chiamata ogni 60 s dal task Zigbee (zb_wdt_feed_cb). */
+static void time_sync_check(void)
+{
+    if (s_time_next_us != 0 && esp_timer_get_time() >= s_time_next_us) {
+        s_time_next_us = 0;
+        time_request_cb(0);
+    }
 }
 
 static void time_request_cb(uint8_t param)
 {
     (void)param;
     if (!zigbee_is_ready()) {
-        esp_zb_scheduler_alarm(time_request_cb, 0, TIME_REQ_RETRY_MS);
+        schedule_time_request(TIME_REQ_RETRY_MS);
         return;
+    }
+    if (s_time_req_pending) {
+        return;   /* una richiesta e' gia' in corso: aspetta risposta o timeout */
     }
     static uint16_t attrs[] = { ESP_ZB_ZCL_ATTR_TIME_LOCAL_TIME_ID };
     esp_zb_zcl_read_attr_cmd_t req = {0};
@@ -404,12 +509,18 @@ static void time_request_cb(uint8_t param)
     req.attr_field  = attrs;
     s_time_req_pending = true;
     esp_zb_zcl_read_attr_cmd_req(&req);
+    esp_zb_scheduler_alarm_cancel(time_request_timeout_cb, 0);
     esp_zb_scheduler_alarm(time_request_timeout_cb, 0, TIME_REQ_TIMEOUT_MS);
 }
 
 static esp_err_t handle_read_attr_resp(const esp_zb_zcl_cmd_read_attr_resp_message_t *msg)
 {
     if (msg == NULL || msg->info.cluster != ESP_ZB_ZCL_CLUSTER_ID_TIME) {
+        return ESP_OK;
+    }
+    /* Una sola risposta per richiesta: nel log del 25/11 ne arrivavano fino a 6
+     * per volta, e ognuna programmava un altro controllo. */
+    if (!s_time_req_pending) {
         return ESP_OK;
     }
     for (const esp_zb_zcl_read_attr_resp_variable_t *v = msg->variables; v; v = v->next) {
@@ -426,6 +537,7 @@ static esp_err_t handle_read_attr_resp(const esp_zb_zcl_cmd_read_attr_resp_messa
             continue;   /* ora non valida */
         }
         s_time_req_pending = false;
+        esp_zb_scheduler_alarm_cancel(time_request_timeout_cb, 0);
         timesync_set_reference(local_secs);
 
         /* prossimo controllo: alle TIME_SYNC_HOUR:MIN (oggi o domani) */
@@ -435,7 +547,8 @@ static esp_err_t handle_read_attr_resp(const esp_zb_zcl_cmd_read_attr_resp_messa
         ESP_LOGI(TAG, "Ora da HA ricevuta (%02lu:%02lu), prossimo controllo tra %lu h %02lu min",
                  (unsigned long)(sod / 3600), (unsigned long)(sod / 60 % 60),
                  (unsigned long)(delay / 3600), (unsigned long)(delay / 60 % 60));
-        esp_zb_scheduler_alarm(time_request_cb, 0, delay * 1000);
+        /* niente allarme di ore (overflow): solo l'istante, controllato ogni 60 s */
+        s_time_next_us = esp_timer_get_time() + (int64_t)delay * 1000000LL;
         return ESP_OK;
     }
     return ESP_OK;
@@ -452,7 +565,7 @@ static void reporting_ready_cb(uint8_t param)
      * dopo, la catena di alarm giornaliera si mantiene da sola) */
     if (!s_time_sync_started) {
         s_time_sync_started = true;
-        esp_zb_scheduler_alarm(time_request_cb, 0, 5000);
+        schedule_time_request(5000);
     }
 }
 
@@ -477,6 +590,7 @@ static void setup_reporting(const esp_zb_ieee_addr_t coord_ieee)
         switch (m->kind) {
         case K_ONOFF:
         case K_MODE_IS:
+        case K_BOOL:
             rec.attrType          = ESP_ZB_ZCL_ATTR_TYPE_BOOL;
             rec.reportable_change = &bool_change;
             break;
@@ -602,20 +716,27 @@ static void add_dhw_setpoint_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, cha
 }
 
 /* EP5: Temperature Measurement -> tdhw1 */
-static void add_dhw_temp_endpoint(esp_zb_ep_list_t *ep_list)
+/* Temperature Measurement: min/max in centesimi di grado */
+static void add_temp_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, int16_t min_c, int16_t max_c,
+                              const char *label)
 {
     esp_zb_cluster_list_t *cl = new_cluster_list();
     esp_zb_temperature_meas_cluster_cfg_t t_cfg = {
         .measured_value = 0,
-        .min_value      = 0,
-        .max_value      = 9000,
+        .min_value      = min_c,
+        .max_value      = max_c,
     };
     esp_zb_cluster_list_add_temperature_meas_cluster(cl,
         esp_zb_temperature_meas_cluster_create(&t_cfg), ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     /* CLIENT role: vedi nota sugli Analog Output (esp-idf#15962) */
     esp_zb_cluster_list_add_temperature_meas_cluster(cl,
         esp_zb_temperature_meas_cluster_create(&t_cfg), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
-    register_ep(ep_list, cl, EP_DHW_TEMP, ESP_ZB_HA_TEMPERATURE_SENSOR_DEVICE_ID, "Temperature Measurement -> tdhw1");
+    register_ep(ep_list, cl, ep, ESP_ZB_HA_TEMPERATURE_SENSOR_DEVICE_ID, label);
+}
+
+static void add_dhw_temp_endpoint(esp_zb_ep_list_t *ep_list)
+{
+    add_temp_endpoint(ep_list, EP_DHW_TEMP, 0, 9000, "Temperature Measurement -> tdhw1");
 }
 
 /* EP6/7: Analog Input -> sensore in HA (nome da description, unita' da engineering_units) */
@@ -701,6 +822,58 @@ static void create_endpoints(esp_zb_ep_list_t *ep_list)
     add_binary_input_endpoint(ep_list, EP_MODE_HEATING, d_heat);
     add_binary_input_endpoint(ep_list, EP_MODE_COOLING, d_cool);
     add_binary_input_endpoint(ep_list, EP_MODE_DEFROST, d_defr);
+
+    /* Monitoraggio (26/11/2026). Stringhe ZCL: primo byte = lunghezza. */
+    static char d_flow[]   = "\x07""Portata";
+    static char d_pump[]   = "\x12""Pompa circolazione";
+    static char d_comp[]   = "\x0B""Compressore";
+    static char d_hpump[]  = "\x13""Pompa riscaldamento";
+    static char d_run[]    = "\x0F""Ore compressore";
+    static char d_qch[]    = "\x15""Energia riscaldamento";
+    static char d_qdhw[]   = "\x0B""Energia ACS";
+    static char d_qtot[]   = "\x0E""Energia totale";
+    static char d_mode[]   = "\x0E""Modo operativo";
+    static char d_hyst[]   = "\x0C""Isteresi ACS";
+    static char d_curve[]  = "\x0F""Curva climatica";
+    static char d_adj[]    = "\x0C""Slope Offset";   /* nome del manuale RoCon */
+    static uint16_t u_lpm  = BACNET_UNIT_LITERS_PER_MINUTE;
+    static uint16_t u_pct  = BACNET_UNIT_PERCENT;
+    static uint16_t u_h    = BACNET_UNIT_HOURS;
+    static uint16_t u_kwh  = BACNET_UNIT_KILOWATT_HOURS;
+    static uint16_t u_dk   = BACNET_UNIT_DELTA_KELVIN;
+    static float res_1     = 1.0f;
+    static float res_01    = 0.1f;
+
+    add_temp_endpoint(ep_list, EP_FLOW_TEMP,    -2000, 9000, "Temperature Measurement -> tv");
+    add_temp_endpoint(ep_list, EP_RETURN_TEMP,  -2000, 9000, "Temperature Measurement -> tr");
+    add_temp_endpoint(ep_list, EP_FLOW_BH_TEMP, -2000, 9000, "Temperature Measurement -> tvbh");
+    add_temp_endpoint(ep_list, EP_TARGET_FLOW,  -2000, 9000, "Temperature Measurement -> target_supply_temperature");
+    add_temp_endpoint(ep_list, EP_OUTSIDE_TEMP, -4000, 6000, "Temperature Measurement -> temperature_outside");
+    add_analog_input_endpoint(ep_list, EP_FLOW_RATE,      d_flow,  &u_lpm,  &res_01);
+    add_analog_input_endpoint(ep_list, EP_CIRC_PUMP,      d_pump,  &u_pct,  &res_1);
+    add_binary_input_endpoint(ep_list, EP_COMPRESSOR,     d_comp);
+    add_binary_input_endpoint(ep_list, EP_HEATING_PUMP,   d_hpump);
+    add_analog_input_endpoint(ep_list, EP_RUNTIME_COMP,   d_run,   &u_h,    &res_1);
+    add_analog_input_endpoint(ep_list, EP_ENERGY_CH,      d_qch,   &u_kwh,  &res_1);
+    add_analog_input_endpoint(ep_list, EP_ENERGY_DHW,     d_qdhw,  &u_kwh,  &res_1);
+    add_analog_input_endpoint(ep_list, EP_ENERGY_TOTAL,   d_qtot,  &u_kwh,  &res_1);
+    add_analog_input_endpoint(ep_list, EP_OPERATING_MODE, d_mode,  &u_none, &res_err);
+    add_analog_input_endpoint(ep_list, EP_DHW_HYST,       d_hyst,  &u_dk,   &res_01);
+    add_analog_input_endpoint(ep_list, EP_HEATING_CURVE,  d_curve, &u_none, &res_press);
+    add_analog_input_endpoint(ep_list, EP_FLOW_ADJUST,    d_adj,   &u_dk,   &res_01);
+
+    /* Monitoraggio (30/11/2026): resistenze, setpoint ambiente, limite di riscaldamento.
+     * Stringhe ZCL: primo byte = lunghezza. */
+    static char d_qbhch[]  = "\x18""Energia resistenza risc.";
+    static char d_qbhdhw[] = "\x16""Energia resistenza ACS";
+    static char d_troom[]  = "\x11""Setpoint ambiente";
+    static char d_hlim[]   = "\x14""Limite riscaldamento";
+    static uint16_t u_degc = BACNET_UNIT_DEGREES_CELSIUS;
+
+    add_analog_input_endpoint(ep_list, EP_ENERGY_BH_CH,   d_qbhch,  &u_kwh,  &res_1);
+    add_analog_input_endpoint(ep_list, EP_ENERGY_BH_DHW,  d_qbhdhw, &u_kwh,  &res_1);
+    add_analog_input_endpoint(ep_list, EP_ROOM_SETPOINT,  d_troom,  &u_degc, &res_01);
+    add_analog_input_endpoint(ep_list, EP_HEATING_LIMIT,  d_hlim,   &u_degc, &res_01);
 
     add_virtual_switch_endpoint(ep_list, BLE_SWITCH_EP,     "aggiornamento BLE",        false);
     add_virtual_switch_endpoint(ep_list, PROG_SWITCH_EP,    "modalita' programmazione", false);
@@ -890,11 +1063,27 @@ static void zigbee_phy_reset(const char *reason)
     esp_restart();
 }
 
+/* Se lo stack rifiuta la richiesta di commissioning non arriva nessun segnale,
+ * quindi nessuno la ripeterebbe: prima qui si stampava solo l'errore e il bridge
+ * poteva restare "non connesso" per sempre (dati fermi in HA, comandi ancora
+ * ricevuti). Ora si riprova tra 30 s; per lo steering il rifiuto conta come
+ * fallimento, cosi' dopo STEERING_MAX_FAILS scatta il phy reset come per gli
+ * steering falliti. */
 static void bdb_start_cb(uint8_t mode_mask)
 {
-    ESP_RETURN_ON_FALSE(
-        esp_zb_bdb_start_top_level_commissioning(mode_mask) == ESP_OK,
-        , TAG, "Errore commissioning BDB");
+    esp_err_t err = esp_zb_bdb_start_top_level_commissioning(mode_mask);
+    if (err == ESP_OK) {
+        return;
+    }
+    ESP_LOGW(TAG, "Commissioning BDB (modo 0x%02x) rifiutato: %s - riprovo tra 30s",
+             mode_mask, esp_err_to_name(err));
+    if (mode_mask == ESP_ZB_BDB_MODE_NETWORK_STEERING) {
+        s_steering_fail_count++;
+        if (s_steering_fail_count >= STEERING_MAX_FAILS) {
+            zigbee_phy_reset("steering rifiutato");
+        }
+    }
+    esp_zb_scheduler_alarm((esp_zb_callback_t)bdb_start_cb, mode_mask, 30000);
 }
 
 static void coordinator_ping_result(esp_zb_zdp_status_t zdo_status,
@@ -912,6 +1101,11 @@ static void coordinator_ping_result(esp_zb_zdp_status_t zdo_status,
             s_coordinator_confirmed = true;
             ESP_LOGI(TAG, "Coordinator raggiungibile - operativo");
             led_set_state(LED_OPERATIONAL);
+            /* Prima di configurare il reporting scrive negli attributi i valori gia'
+             * letti dal bus: configurato il reporting lo stack manda subito il valore
+             * corrente, e senza questo HA riceveva per un attimo 0.0 (temperatura,
+             * pressione) dopo ogni riavvio. Il report vero parte da reporting_ready_cb. */
+            push_dirty();
             setup_reporting(resp->ieee_addr);
             /* Stato reale degli interruttori virtuali EP20-23 (dopo un riavvio HA mostrava l'ultimo). */
             report_virtual_switches();
@@ -965,6 +1159,7 @@ static void coordinator_ping_cb(uint8_t param)
 {
     (void)param;
     if (!s_zigbee_ready) return;
+    s_hb_ping = xTaskGetTickCount();
 
     s_ping_tick++;
     if (s_ping_tick < COORDINATOR_PING_TICKS) {
@@ -1026,6 +1221,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
                 zigbee_hard_reset("addr=0xFFFF");
             }
             s_steering_fail_count = 0;
+            s_hb_ping = xTaskGetTickCount();   /* prima di s_zigbee_ready: il watchdog non vede un battito vecchio */
             s_zigbee_ready = true;
             ESP_LOGI(TAG, "Rete trovata: canale %d, PAN 0x%04hx, addr 0x%04hx - verifico coordinator...",
                      esp_zb_get_current_channel(), esp_zb_get_pan_id(), esp_zb_get_short_address());
@@ -1079,14 +1275,57 @@ static void zb_wdt_feed_cb(uint8_t param)
 {
     (void)param;
     s_zb_last_feed = xTaskGetTickCount();
+    time_sync_check();
     esp_zb_scheduler_alarm(zb_wdt_feed_cb, 0, ZB_WDT_FEED_INTERVAL_MS);
+}
+
+/* Protezione generale: se il bridge resta "non connesso" (zigbee_is_ready() falso)
+ * per piu' di ZB_NOT_READY_MAX_MS, deep sleep 3 s e riavvio CON le credenziali.
+ * Copre gli stati senza uscita in cui lo stack e' vivo ma il firmware non torna
+ * operativo (visto il 24/11/2026: dati fermi tutta la notte, comandi ricevuti).
+ * Vale anche se il bridge non e' ancora associato: lo steering riparte dopo il
+ * riavvio, quindi l'associazione resta possibile. */
+#define ZB_NOT_READY_MAX_MS       (15 * 60 * 1000)
+
+/* Catene di allarmi ferme (vedi s_hb_attr_sync / s_hb_ping): oltre questo tempo senza
+ * battito, deep sleep 3 s e riavvio CON le credenziali. Invio valori ogni 2 s, keepalive
+ * ogni 60 s: 3 minuti sono molti cicli persi, non un ritardo normale. */
+#define ZB_CHAIN_MAX_MS           (3 * 60 * 1000)
+
+static void zb_chain_stalled_restart(const char *what, TickType_t since)
+{
+    ESP_LOGE("zb_wdt", "%s fermo da %lu s - deep sleep 3s, credenziali conservate", what,
+             (unsigned long)((xTaskGetTickCount() - since) * portTICK_PERIOD_MS / 1000));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_sleep_enable_timer_wakeup(3ULL * 1000 * 1000);
+    esp_deep_sleep_start();
 }
 
 static void zb_watchdog_task(void *pv)
 {
+    TickType_t last_ready = xTaskGetTickCount();
+    s_hb_attr_sync = last_ready;
+    s_hb_ping      = last_ready;
     vTaskDelay(pdMS_TO_TICKS(ZB_WDT_FEED_INTERVAL_MS + 30000));
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(ZB_WDT_CHECK_INTERVAL_MS));
+        /* differenze di tick senza segno: corrette anche quando il tick torna a 0 (49,7 giorni) */
+        TickType_t now = xTaskGetTickCount();
+        if (now - s_hb_attr_sync > pdMS_TO_TICKS(ZB_CHAIN_MAX_MS)) {
+            zb_chain_stalled_restart("Invio valori (allarme 2 s)", s_hb_attr_sync);
+        }
+        if (s_zigbee_ready && now - s_hb_ping > pdMS_TO_TICKS(ZB_CHAIN_MAX_MS)) {
+            zb_chain_stalled_restart("Keepalive (allarme 60 s)", s_hb_ping);
+        }
+        if (zigbee_is_ready()) {
+            last_ready = xTaskGetTickCount();
+        } else if (xTaskGetTickCount() - last_ready > pdMS_TO_TICKS(ZB_NOT_READY_MAX_MS)) {
+            ESP_LOGE("zb_wdt", "Non connesso da oltre %d min - deep sleep 3s, credenziali conservate",
+                     ZB_NOT_READY_MAX_MS / 60000);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_sleep_enable_timer_wakeup(3ULL * 1000 * 1000);
+            esp_deep_sleep_start();
+        }
         TickType_t elapsed = xTaskGetTickCount() - s_zb_last_feed;
         if (elapsed > pdMS_TO_TICKS(ZB_WDT_TIMEOUT_MS)) {
             ESP_LOGE("zb_wdt", "Stack Zigbee non risponde da %lu s - deep sleep 3s",
@@ -1190,6 +1429,12 @@ static void esp_zb_task(void *pv)
     esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK);
 
     ESP_ERROR_CHECK(esp_zb_start(false));
+
+    /* Zigbee parte dopo il primo giro di letture CAN (main.c): scrive subito negli
+     * attributi i valori gia' letti, cosi' ZHA, quando legge gli attributi al rientro
+     * in rete, trova quelli veri e non 0 / off. Nessun report qui (s_reporting_ready
+     * e' falso): l'invio vero parte con il reporting. */
+    push_dirty();
 
     s_zb_last_feed = xTaskGetTickCount();
     esp_zb_scheduler_alarm(zb_wdt_feed_cb, 0, ZB_WDT_FEED_INTERVAL_MS);
