@@ -13,7 +13,7 @@
  *         tutti spenti = standby)
  * Nomi delle entita' in HA dall'attributo description (ZHA fallback name).
  *
- * Invio dello stato a HA con lo stesso schema di ConsoleZ906 (vedi zigbee.c).
+ * Invio dello stato a HA: vedi zigbee.c.
  */
 
 #pragma once

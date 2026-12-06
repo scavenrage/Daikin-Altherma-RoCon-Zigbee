@@ -288,7 +288,7 @@ polled:
 void app_main(void)
 {
     /* NVS prima del controllo sul reset: serve a leggere il segno di riavvio voluto
-     * (stesso schema di Daikin VAM; prima era in zigbee_start). */
+     * (prima era in zigbee_start). */
     ESP_ERROR_CHECK(nvs_flash_init());
 
     {

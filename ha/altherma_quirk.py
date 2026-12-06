@@ -4,7 +4,6 @@ Firmware: firmware/main/zigbee.c. Analog Output / Analog Input / Binary Input pr
 dall'attributo description; i sensori di temperatura (cluster Temperature Measurement) non
 hanno description, quindi il nome lo dà questa quirk. Endpoint 20-23: interruttori virtuali.
 Firme QuirkBuilder.change_entity_metadata verificate su zha-device-handlers dev (26/11/2026).
-Modello: ha/daikin_vam_quirk.py del progetto Daikin-VAM-P1P2-SlaveController.
 """
 
 from zigpy.zcl.clusters.general import AnalogInput, OnOff

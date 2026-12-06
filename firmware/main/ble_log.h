@@ -2,7 +2,7 @@
  * ble_log.h — log del firmware via BLE, mentre Zigbee funziona (esperimento)
  *
  * Il flag è salvato in NVS e resta attivo, anche dopo i riavvii, finché non viene
- * disattivato dall'interruttore virtuale (EP23 su Altherma, EP13 su smart switch/Daikin) o con una pressione breve di BOOT.
+ * disattivato dall'interruttore virtuale (EP23) o con una pressione breve di BOOT.
  * Nessun timer. Attivare o disattivare riavvia il dispositivo.
  *
  * Con il flag attivo: parte il BLE (peripheral, 1 connessione) accanto a Zigbee, tutto

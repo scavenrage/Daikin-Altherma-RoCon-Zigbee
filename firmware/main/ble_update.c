@@ -15,7 +15,7 @@
  *   0x13 ERASE     valore = 1 cancellazione programmata, 2 credenziali cancellate (riavvio imminente)
  *   0x7F ERROR     valore = codice errore (E_*)
  *
- * ZB2: le credenziali Zigbee sono il namespace NVS "zigbee" più la partizione "zb_fct"
+ * Lib 2.x: le credenziali Zigbee sono il namespace NVS "zigbee" più la partizione "zb_fct"
  * (come il factory reset Zigbee, vedi maint_erase_zigbee_credentials); la configurazione
  * (stato VMC, flag BLE) non viene toccata.
  */
@@ -424,7 +424,7 @@ static void host_task(void *param)
 
 static void erase_zigbee_credentials(void)
 {
-    /* ZB2: le credenziali sono nel namespace NVS "zigbee" (+ zb_fct), vedi maint.h */
+    /* Lib 2.x: le credenziali sono nel namespace NVS "zigbee" (+ zb_fct), vedi maint.h */
     maint_erase_zigbee_credentials(false);
 }
 

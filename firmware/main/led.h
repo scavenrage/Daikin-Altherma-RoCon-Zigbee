@@ -1,8 +1,7 @@
 /*
  * led.h - Gestione LED di stato su GPIO22
  *
- * Stessi pattern del firmware smart_switch, cosi' il significato del LED
- * e' uguale su tutti i dispositivi:
+ * Pattern del LED:
  *   LED_BOOT              -> lampeggio rapido 100ms (firmware sta partendo)
  *   LED_ZIGBEE_SEARCHING  -> doppio blink ogni 2s  (cerca rete / steering)
  *   LED_OPERATIONAL       -> singolo blink ogni 5s (operativo, heartbeat)

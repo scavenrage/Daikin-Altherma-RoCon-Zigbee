@@ -1,18 +1,15 @@
 /*
  * zigbee.c - Stack Zigbee/ZHA e ponte verso i parametri RoCon curati.
  *
- * Infrastruttura di join/keepalive/watchdog/factory-reset portata quasi
- * identica dal progetto smart_switch (ESP32-H2-Custom-Zigbee 5.5), che la
- * usa in produzione da tempo. Niente OTA Zigbee: il livello di compatibilita'
- * 1.x di esp-zigbee-lib 2.x non lo supporta (vedi ZB2); aggiornamento via BLE (EP20).
+ * Niente OTA Zigbee: il livello di compatibilita' 1.x di esp-zigbee-lib 2.x
+ * non lo supporta; aggiornamento via BLE (EP20).
  *
  * esp-zigbee-lib 2.x (senza ZBOSS) tramite il livello di compatibilita' 1.x
- * (CONFIG_ZB_SDK_1xx), come smart switch ZB2 e Daikin VAM. Tutte le chiamate
+ * (CONFIG_ZB_SDK_1xx). Tutte le chiamate
  * all'SDK avvengono nel task Zigbee (callback e allarmi): rocon_task passa i
  * valori solo in memoria (zigbee_notify_rocon_value), quindi niente lock.
  *
- * Interruttori virtuali di manutenzione EP20-23 (su smart switch/Daikin sono
- * EP10-13, qui EP10-11 sono gia' usati): 20 = aggiornamento BLE, 21 = PROG
+ * Interruttori virtuali di manutenzione EP20-23: 20 = aggiornamento BLE, 21 = PROG
  * (download seriale), 22 = RESCRED (factory reset Zigbee), 23 = log via BLE.
  */
 
@@ -52,7 +49,7 @@ static const char *TAG = "zigbee";
 /* ── Configurazione Zigbee ───────────────────────────────────────────── */
 #define INSTALLCODE_POLICY_ENABLE    false
 #define MAX_CHILDREN                 10
-#define ESP_ZB_PRIMARY_CHANNEL_MASK  ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK   /* canali 11-26: si associa al coordinatore su qualunque canale (come ConsoleZ906) */
+#define ESP_ZB_PRIMARY_CHANNEL_MASK  ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK   /* canali 11-26: si associa al coordinatore su qualunque canale */
 
 #define ESP_MANUFACTURER_NAME  "\x0A""Scavenrage"
 #define ESP_MODEL_IDENTIFIER   "\x0E""AlthermaBridge"
@@ -111,7 +108,7 @@ static const char *TAG = "zigbee";
 #define EP_DHW_SCHED_LAST  (EP_DHW_SCHED_FIRST + DHW_SCHED_SLOTS - 1)
 #define IS_DHW_SCHED_EP(ep) ((ep) >= EP_DHW_SCHED_FIRST && (ep) <= EP_DHW_SCHED_LAST)
 
-/* Interruttori virtuali di manutenzione (On/Off), come EP10-13 di smart switch/Daikin */
+/* Interruttori virtuali di manutenzione (On/Off) */
 #define BLE_SWITCH_EP      20  /* riavvia in modalita' aggiornamento BLE              */
 #define PROG_SWITCH_EP     21  /* riavvia in modalita' programmazione (download)      */
 #define FACTORY_SWITCH_EP  22  /* factory reset Zigbee (RESCRED)                      */
@@ -176,13 +173,13 @@ static void send_rocon_write(const char *name, float value)
 
 /* ── Lettura RoCon -> attributo Zigbee ───────────────────────────────── */
 /*
- * Stesso schema di ConsoleZ906, che in HA aggiorna correttamente lo stato:
+ * Schema che in HA aggiorna correttamente lo stato:
  * rocon_task non chiama MAI API Zigbee, scrive solo valore + flag "dirty".
  * zb_attr_sync_cb gira nel task Zigbee ogni 2 s e spedisce i valori cambiati
  * (set_attribute_val + report one-shot al coordinator), ma solo dopo che
  * setup_reporting() ha configurato reporting e binding verso il coordinator.
  *
- * On/Off: come in ConsoleZ906 NON c'e' il cluster On/Off in ruolo CLIENT
+ * On/Off: NON c'e' il cluster On/Off in ruolo CLIENT
  * (ZHA lo mostrerebbe come binary sensor "Opening") e quindi niente report
  * manuale: basta set_attribute_val, il reporting lo configura ZHA al pairing.
  */
@@ -327,7 +324,7 @@ void zigbee_notify_rocon_value(const char *name, float value)
     }
 }
 
-/* ── Comandi da HA verso il bus (come ConsoleZ906) ────────────────────────
+/* ── Comandi da HA verso il bus ───────────────────────────────────────────
  * Il callback Zigbee non fa lavoro: aggiorna la copia interna, mette il
  * comando in coda e ritorna subito; la scrittura CAN la fa rocon_write_task. */
 typedef struct {
@@ -355,7 +352,7 @@ static void queue_ha_command(uint8_t ep, uint16_t cluster, float value)
         if (m->ep != ep || m->cluster != cluster) {
             continue;
         }
-        /* come ConsoleZ906 (s_vol_present_value = v): la copia interna prende
+        /* la copia interna prende
          * subito il valore comandato, cosi' non rimandiamo a HA quello vecchio */
         m->value      = value;
         m->valid      = true;
@@ -588,7 +585,7 @@ static void reporting_ready_cb(uint8_t param)
     }
 }
 
-/* Come setup_reporting() di ConsoleZ906: configura il reporting in locale
+/* Configura il reporting in locale
  * e fa il bind di ogni cluster verso l'endpoint 1 del coordinator.
  * Ogni endpoint ha un solo cluster mappato, quindi una voce = un bind. */
 static void setup_reporting(const esp_zb_ieee_addr_t coord_ieee)
@@ -694,7 +691,7 @@ static void add_opt_attr(esp_err_t (*add)(esp_zb_attribute_list_t *, uint16_t, v
     }
 }
 
-/* EP1: On/Off -> 1_dhw (solo SERVER, come ConsoleZ906: niente "Opening") */
+/* EP1: On/Off -> 1_dhw (solo SERVER: niente "Opening") */
 static void add_dhw_switch_endpoint(esp_zb_ep_list_t *ep_list)
 {
     esp_zb_cluster_list_t *cl = new_cluster_list();
@@ -708,7 +705,7 @@ static void add_dhw_switch_endpoint(esp_zb_ep_list_t *ep_list)
     register_ep(ep_list, cl, EP_DHW_SWITCH, ESP_ZB_HA_ON_OFF_OUTPUT_DEVICE_ID, "On/Off -> 1_dhw");
 }
 
-/* EP2..4: Analog Output -> entita' "Numero" in HA (come il volume di ConsoleZ906).
+/* EP2..4: Analog Output -> entita' "Numero" in HA.
  * description = nome dell'entita', engineering_units = gradi C. */
 static void add_dhw_setpoint_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, char *description)
 {
@@ -727,11 +724,11 @@ static void add_dhw_setpoint_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, cha
     add_opt_attr(esp_zb_analog_output_cluster_add_attr, ao, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_DESCRIPTION_ID,       description, ep);
     esp_zb_cluster_list_add_analog_output_cluster(cl, ao, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     /* CLIENT role necessario perche' report_attr_cmd_req con direction=TO_CLI
-       non vada in assert (esp-idf#15962), come in ConsoleZ906 */
+       non vada in assert (esp-idf#15962) */
     esp_zb_cluster_list_add_analog_output_cluster(cl,
         esp_zb_analog_output_cluster_create(&ao_cfg), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
 
-    register_ep(ep_list, cl, ep, 0x000D /* come ConsoleZ906 */, "Analog Output -> setpoint ACS");
+    register_ep(ep_list, cl, ep, 0x000D, "Analog Output -> setpoint ACS");
 }
 
 /* EP38..49: orari ACS, Analog Output in ore (0-24, passo 15 min) */
@@ -817,7 +814,7 @@ static void add_binary_input_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, cha
     register_ep(ep_list, cl, ep, ESP_ZB_HA_SIMPLE_SENSOR_DEVICE_ID, "Binary Input");
 }
 
-/* ── Endpoint virtuali di manutenzione (come smart switch ZB2 / Daikin) ── */
+/* ── Endpoint virtuali di manutenzione ─────────────────────────────── */
 static void add_virtual_switch_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, const char *what,
                                         bool initial_on)
 {
@@ -933,7 +930,7 @@ static void create_endpoints(esp_zb_ep_list_t *ep_list)
     add_virtual_switch_endpoint(ep_list, LOG_SWITCH_EP,     "log via BLE",              ble_log_enabled());
 }
 
-/* ── Interruttori virtuali: azioni (come Daikin) ─────────────────────── */
+/* ── Interruttori virtuali: azioni ──────────────────────────────────── */
 /* L'azione parte da un task a parte, cosi' la risposta Zigbee al comando fa in tempo a partire. */
 typedef void (*maint_action_t)(void);
 
@@ -1066,7 +1063,7 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t cb_id, const
 }
 
 /* ── Segnali Zigbee (join/steering/keepalive) ─────────────────────────
- * Portato da smart_switch, che lo usa in produzione: gestisce steering,
+ * Gestisce steering,
  * island detection tramite ping ZDO periodico al coordinator. Coordinator
  * irraggiungibile per COORDINATOR_PING_MAX_FAILS ping: deep sleep 3 s e riavvio
  * CON le credenziali. Steering fallito STEERING_MAX_FAILS volte: phy reset
@@ -1085,7 +1082,7 @@ static void coordinator_ping_timeout_cb(uint8_t param);
 static void zigbee_hard_reset(const char *reason)
 {
     /* 2.x: credenziali nel namespace NVS "zigbee" (+ zb_fct, vecchia zb_storage):
-     * cancellate da maint_erase_zigbee_credentials (stessa funzione di ZB2/Daikin). */
+     * cancellate da maint_erase_zigbee_credentials */
     ESP_LOGW(TAG, "*** ZIGBEE HARD RESET (%s) - cancello credenziali Zigbee ***", reason);
     led_set_state(LED_ERROR);
     maint_erase_zigbee_credentials(true);
@@ -1187,8 +1184,8 @@ static void coordinator_ping_result(esp_zb_zdp_status_t zdo_status,
              * obbligherebbe a riassociare il dispositivo. Si riavvia passando dal deep sleep di
              * 3 s (reinizializza il radio come un power cycle) mantenendo le credenziali:
              * all'avvio lo stack tenta il rejoin con i dati salvati. Se il coordinator e' ancora
-             * spento il ciclo si ripete finche' non torna. Stessa correzione dello SmartSwitch
-             * v2.0.1 (prima qui c'era zigbee_hard_reset(), eredita' dei problemi di ZBOSS).
+             * spento il ciclo si ripete finche' non torna (prima qui c'era zigbee_hard_reset(),
+             * eredita' dei problemi di ZBOSS).
              * Il risveglio da deep sleep (ESP_RST_DEEPSLEEP) non fa scattare il recupero da
              * reset non pulito in app_main. */
             ESP_LOGW(TAG, "Coordinator irraggiungibile da %d ping - deep sleep 3s, credenziali conservate",
@@ -1282,7 +1279,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
             ESP_LOGI(TAG, "Rete trovata: canale %d, PAN 0x%04hx, addr 0x%04hx - verifico coordinator...",
                      esp_zb_get_current_channel(), esp_zb_get_pan_id(), esp_zb_get_short_address());
             s_ping_tick = COORDINATOR_PING_TICKS - 1;
-            /* una sola catena di keepalive (in 2.x due catene erano possibili, visto su ZB2) */
+            /* una sola catena di keepalive (in 2.x due catene erano possibili) */
             esp_zb_scheduler_alarm_cancel(coordinator_ping_cb, 0);
             esp_zb_scheduler_alarm(coordinator_ping_cb, 0, 1000);
         } else {
@@ -1320,7 +1317,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
     }
 }
 
-/* ── Watchdog applicativo Zigbee (come smart_switch) ─────────────────── */
+/* ── Watchdog applicativo Zigbee ─────────────────────────────────────── */
 #define ZB_WDT_FEED_INTERVAL_MS   60000
 #define ZB_WDT_TIMEOUT_MS         180000
 #define ZB_WDT_CHECK_INTERVAL_MS  30000
@@ -1393,7 +1390,7 @@ static void zb_watchdog_task(void *pv)
     }
 }
 
-/* ── Factory reset Zigbee (pulsante BOOT / GPIO9, come smart_switch) ─── */
+/* ── Factory reset Zigbee (pulsante BOOT / GPIO9) ────────────────────── */
 #define FACTORY_RESET_GPIO       GPIO_NUM_9
 #define FACTORY_RESET_HOLD_S     5
 
@@ -1433,7 +1430,7 @@ static void factory_reset_task(void *pv)
 
         if (!held) {
             /* Pressione breve (0.3 s - 5 s) con il log via BLE attivo: lo disattiva e riavvia
-             * (come smart switch ZB2 / Daikin). */
+             */
             if (held_ticks >= 3 && ble_log_enabled()) {
                 ESP_LOGW(TAG, "GPIO9: pressione breve - disattivo il log via BLE");
                 ble_log_set_enabled_and_restart(false);
@@ -1449,8 +1446,7 @@ static void factory_reset_task(void *pv)
 
 /* ── Task Zigbee ───────────────────────────────────────────────────── */
 /* Migrazione una tantum dei dati Zigbee 1.x (zb_storage, ZBOSS) -> 2.x (nvs, namespace
- * "zigbee"), come in ZB2 (provata: il modulo rientra in rete da solo) e Daikin, basata
- * sull'esempio Espressif examples/nvram_migration. Dopo nvs_flash_init, prima dell'avvio
+ * "zigbee"), basata sull'esempio Espressif examples/nvram_migration. Dopo nvs_flash_init, prima dell'avvio
  * dello stack. Il marcatore "zb2_mig/done" evita di ripeterla; un solo tentativo,
  * riuscito o no, senza bloccare l'avvio. */
 static void zb2_migrate_legacy_nvram(void)
@@ -1495,7 +1491,7 @@ static void esp_zb_task(void *pv)
     s_zb_last_feed = xTaskGetTickCount();
     esp_zb_scheduler_alarm(zb_wdt_feed_cb, 0, ZB_WDT_FEED_INTERVAL_MS);
     /* Keepalive avviato solo dopo STEERING riuscito: avviarlo anche qui creava
-     * due catene di allarmi in 2.x (visto su ZB2) */
+     * due catene di allarmi in 2.x */
     esp_zb_scheduler_alarm(zb_attr_sync_cb, 0, 2000);
 
     esp_zb_stack_main_loop();

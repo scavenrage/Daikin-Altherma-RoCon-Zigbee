@@ -1,7 +1,7 @@
 /*
  * led.c - Task FreeRTOS per la gestione del LED di stato (GPIO22)
  *
- * Ripreso dal firmware smart_switch. Il task gira in loop e implementa il
+ * Il task gira in loop e implementa il
  * pattern corrispondente allo stato corrente; il resto del codice chiama
  * solo led_set_state().
  */
