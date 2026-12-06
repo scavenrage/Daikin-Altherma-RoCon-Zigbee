@@ -17,8 +17,11 @@ clock in sync with Home Assistant.
   produced energy (heating, DHW, total), backup-heater energy (heating, DHW),
   DHW hysteresis, heating curve slope, mixer-circuit flow offset, room temperature set value,
   heating limit.
-- **Writable from Home Assistant**: "1x hot water" (one-shot DHW boost) and the three DHW
-  setpoints (35–70 °C, 0.5 °C steps).
+- **Writable from Home Assistant**: "1x hot water" (one-shot DHW boost), the three DHW
+  setpoints (35–70 °C, 0.5 °C steps) and the **DHW time program** (start and end of the three
+  cycles, one set for weekdays and one for the weekend, 15-minute steps). The time program
+  commands are not documented by the projects listed in [Credits](#credits): they were captured
+  on the bus while changing the program from the panel.
 - **Clock sync**: reads the local time from the Zigbee coordinator (DST included) at start-up
   and every day at 20:00, and corrects the RoCon date and time when they differ by more than
   2 minutes. Writing the RoCon clock is not documented by the projects listed in
@@ -173,6 +176,8 @@ Manufacturer `Scavenrage`, model `AlthermaBridge`, router. Joins a network on an
 | 35 | Analog Input | `qboh` | Heat produced by the backup heater for DHW (kWh) |
 | 36 | Analog Input | `target_room1_temperature` | Room temperature set value (°C): shifts the heating curve |
 | 37 | Analog Input | `heating_limit_day` | Heating limit, day (°C): summer switch-off |
+| 38–43 | Analog Output | DHW program, Mon–Fri | Numbers "ACS feriali F1/F2/F3 inizio/fine" (h, 0–24) |
+| 44–49 | Analog Output | DHW program, Sat–Sun | Numbers "ACS festivi F1/F2/F3 inizio/fine" (h, 0–24) |
 
 EP1 also has a **Time** cluster client, used to read the local time from the coordinator for
 the clock sync. Analog Output, Analog Input and Binary Input entities take their name from the
@@ -210,6 +215,19 @@ Checked in the RoCon installer manual (FA ROTEX RoCon HP 01/2016):
 
 The three DHW setpoints are the three switching cycles of the RoCon DHW time program.
 
+**DHW time program (EP38–49).** Each cycle has a start and an end, in hours with 15-minute
+steps (6.25 = 06:15, 24 = 24:00). The RoCon has a program for every day of the week; the
+bridge exposes two blocks: *feriali* (weekdays, read from Monday) and *festivi* (weekend, read
+from Saturday). Changing one value from Home Assistant rewrites the three cycles of every day
+of that block (Monday–Friday or Saturday–Sunday), the same way the panel writes one day.
+Different times for single days are not supported: set them on the panel, and note that the
+next write from Home Assistant overwrites the whole block again.
+- An empty cycle ("--:--" on the panel) reads 0 for both start and end. To empty a cycle,
+  set start = end.
+- A start later than the end is refused, and the entity goes back to the RoCon value within
+  about a minute. To move a cycle later, set the end first, then the start.
+- The values are read again after each full poll cycle (about 28 s).
+
 ### Exposed entities vs. what the RoCon offers
 
 The entities above are **only part** of what is available: the ones useful to follow domestic
@@ -226,14 +244,13 @@ hot water and heating.
   `s_curated_writable` in `firmware/main/rocon_params.c`: the `writable` flag of the table alone
   is not enough, on purpose.
 - **Not reverse-engineered yet.** The RoCon has more than these 106 parameters. Known gaps:
-  the time programs (switching times of the heating and DHW programs) are not documented by
-  the projects in [Credits](#credits); the panel reads at least one parameter that is not in the
-  table (`FA C0 B4`); after a "1x hot water" command four unknown values (`0A 5D`, `79 5D`, `0A 5E`,
+  the heating time programs (only the DHW program is decoded, see above); the panel reads at
+  least one parameter that is not in the table (`FA C0 B4`); after a "1x hot water" command four unknown values (`0A 5D`, `79 5D`, `0A 5E`,
   `0A 53`) were seen changing for about 2 s; sending a room temperature, as a RoCon U1 room
   station does, is not possible today.
-- **Clock write is new.** Date and time are read-only in the projects in [Credits](#credits);
-  the write commands used for the clock sync were found here by sniffing the bus while
-  setting the clock from the panel.
+- **Clock and DHW program are new.** Date and time are read-only in the projects in
+  [Credits](#credits), and the time programs are not in their tables; the commands used here
+  were found by sniffing the bus while changing them from the panel.
 
 To look for more, set `SNIFF_MODE_ENABLED` to 1 in `firmware/main/config.h`: the bridge stops
 polling and prints every frame on the bus (time, ID, data, parameter name when known), so you
@@ -305,6 +322,12 @@ can type `prog` (download mode), `reset` (restart) or `help`.
 - Clock: day, month, year (2 digits), hour and minute are written with `30 00 FA 01 22..26 VV 00`.
   Frames must be spaced (the bridge waits 100 ms): with 10 ms between frames one was lost. The
   bridge reads the values back to verify them and retries up to 3 times.
+- DHW time program: read with `31 00 FA 17 DK 00 00`, written with `30 00 FA 17 DK SS EE`.
+  D = day (1 = Monday … 7 = Sunday), K = cycle (0–2), SS / EE = start / end in quarter hours
+  (`14` = 05:00, `60` = 24:00), `80 80` = empty cycle. The board (ID 0x180) answers
+  `22 xx FA 17 DK SS EE`. The panel writes the three cycles of a day about 10 ms apart; the
+  bridge waits 20 ms between frames. Indices `FA 15`, `FA 16` and `FA 19` answered `80 00` on
+  the author's unit; `FA 18 10` reads 05:00–21:00 (meaning not known).
 - After a write from Home Assistant, readings that still carry the old value are ignored for
   30 s, because the RoCon can keep answering with the previous value for a few seconds.
 

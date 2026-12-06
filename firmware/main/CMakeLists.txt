@@ -9,6 +9,7 @@ idf_component_register(
         "ble_update.c"
         "ble_log.c"
         "maint.c"
+        "dhw_sched.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         bt

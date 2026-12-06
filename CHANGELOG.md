@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## 2026-12-06
+
+- **New: DHW time program from Home Assistant (EP38–49).** Start and end of the three DHW
+  cycles, one set for weekdays (Mon–Fri, EP38–43) and one for the weekend (Sat–Sun, EP44–49),
+  as numbers in hours with 15-minute steps. A change rewrites the three cycles of every day
+  of the block. The commands (`FA 17 DK`, values in quarter hours, `80` = empty cycle) are
+  not in the reference projects: they were found by sniffing the bus while changing the
+  program from the panel. The device must be removed and added again in ZHA to see the new
+  endpoints
+- The bus sniffer (`SNIFF_MODE_ENABLED`) prints with the log system, so its lines also reach
+  the live log over Bluetooth (LOG switch)
+- **Docs:** README section on the DHW time program and its CAN frames
+- Tested on hardware on 06/12: the 12 values match the panel; writes from Home Assistant
+  (weekdays 06:00–06:30 / 06:30–21:00 / 21:00–23:00, weekend 06:45–07:00 / 07:00–21:00 /
+  21:00–23:00) were sent with no failed frame and the following reads from the RoCon kept
+  the new values
+- Binaries rebuilt from this source
+
+---
+
 ## 2026-12-02
 
 - **Changed:** Zigbee manufacturer name `Scavenrage` instead of `Handmade!` (the quirk matches

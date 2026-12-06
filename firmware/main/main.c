@@ -22,6 +22,7 @@
 #include "ble_update.h"
 #include "can_bus.h"
 #include "config.h"
+#include "dhw_sched.h"
 #include "led.h"
 #include "maint.h"
 #include "rocon_params.h"
@@ -48,6 +49,7 @@ static SemaphoreHandle_t s_first_cycle;
 static void handle_frame(const can_frame_t *f)
 {
     s_rx_frames++;
+    dhw_sched_on_frame(f);   /* orari ACS: indici FA 17 non in tabella */
     const rocon_param_t *p = rocon_param_match(f->data, f->len);
     if (p == NULL || rocon_frame_is_request(p, f->data)) {
         return;
@@ -122,11 +124,14 @@ static void sniff_print(const can_frame_t *f)
     }
     const rocon_param_t *p = rocon_param_match(f->data, f->len);
 
-    printf("SNIFF %8lld ms  ID 0x%03" PRIX32 "  [%d]", (long long)now_ms(), f->id, f->len);
+    /* Con ESP_LOGI (non printf) la riga arriva anche al log via BLE (EP23 LOG):
+     * si puo' ascoltare il bus con il bridge montato, senza cavo seriale. */
+    char hex[8 * 3 + 1] = "";
     for (int i = 0; i < f->len; i++) {
-        printf(" %02X", f->data[i]);
+        snprintf(hex + i * 3, sizeof(hex) - i * 3, " %02X", f->data[i]);
     }
-    printf("%s%s%s\n", p ? "  " : "", p ? p->name : "", date_time ? "  <<< DATA/ORA" : "");
+    ESP_LOGI(TAG, "SNIFF ID 0x%03" PRIX32 " [%d]%s%s%s%s", f->id, f->len, hex,
+             p ? "  " : "", p ? p->name : "", date_time ? "  <<< DATA/ORA" : "");
 }
 #endif
 
@@ -187,6 +192,7 @@ static void rocon_task(void *pv)
 {
     const int count = rocon_param_count();
     int next = 0;
+    int sched_next = DHW_SCHED_READS;   /* orari ACS: partono dopo il primo giro */
     int64_t last_poll = 0;
     int64_t last_status = now_ms();
     int64_t last_rx = now_ms();
@@ -216,14 +222,28 @@ static void rocon_task(void *pv)
         /* in modalita' ascolto non interroghiamo: sul bus resta solo il
          * traffico degli altri nodi (pannello, scheda, unita' esterna) */
         if (!SNIFF_MODE_ENABLED && bus_ok && now - last_poll >= ROCON_POLL_PERIOD_MS) {
+            if (sched_next < DHW_SCHED_READS) {
+                /* orari ACS: 6 letture dopo ogni giro della tabella */
+                can_frame_t sf;
+                dhw_sched_build_read(sched_next++, &sf);
+                if (can_bus_send(&sf) == ESP_OK) {
+                    s_tx_frames++;
+                }
+                last_poll = now;
+                goto polled;
+            }
             send_read_request(next);
             next = (next + 1) % count;
             if (next == 0 && s_first_cycle != NULL) {
                 /* inizio del secondo giro: le risposte del primo sono arrivate */
                 xSemaphoreGive(s_first_cycle);
             }
+            if (next == 0) {
+                sched_next = 0;
+            }
             last_poll = now;
         }
+polled:
 
         /* sincronizzazione orologio (non fa nulla finche' HA non manda l'ora) */
         if (!SNIFF_MODE_ENABLED && bus_ok) {

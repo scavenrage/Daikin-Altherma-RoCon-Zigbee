@@ -41,6 +41,7 @@
 #include "ble_update.h"
 #include "can_bus.h"
 #include "config.h"
+#include "dhw_sched.h"
 #include "maint.h"
 #include "led.h"
 #include "rocon_params.h"
@@ -103,6 +104,12 @@ static const char *TAG = "zigbee";
 #define EP_ENERGY_BH_DHW   35  /* Analog Input      -> qboh (kWh)                     */
 #define EP_ROOM_SETPOINT   36  /* Analog Input      -> target_room1_temperature (°C)  */
 #define EP_HEATING_LIMIT   37  /* Analog Input      -> heating_limit_day (°C)         */
+/* Orari del programma ACS (06/12/2026, vedi dhw_sched.h), Analog Output in ore:
+ * EP38-43 feriali (lun-ven), EP44-49 festivi (sab-dom); per ogni blocco
+ * fascia 1 inizio/fine, fascia 2 inizio/fine, fascia 3 inizio/fine. */
+#define EP_DHW_SCHED_FIRST 38
+#define EP_DHW_SCHED_LAST  (EP_DHW_SCHED_FIRST + DHW_SCHED_SLOTS - 1)
+#define IS_DHW_SCHED_EP(ep) ((ep) >= EP_DHW_SCHED_FIRST && (ep) <= EP_DHW_SCHED_LAST)
 
 /* Interruttori virtuali di manutenzione (On/Off), come EP10-13 di smart switch/Daikin */
 #define BLE_SWITCH_EP      20  /* riavvia in modalita' aggiornamento BLE              */
@@ -145,6 +152,10 @@ bool zigbee_is_ready(void)
 /* ── Scrittura verso il bus RoCon (Zigbee -> CAN) ────────────────────── */
 static void send_rocon_write(const char *name, float value)
 {
+    if (dhw_sched_is_name(name)) {
+        dhw_sched_write(name, value);   /* orari ACS: indici fuori tabella */
+        return;
+    }
     const rocon_param_t *p = rocon_param_find(name);
     if (p == NULL) {
         ESP_LOGE(TAG, "Zigbee->CAN: parametro %s non trovato", name);
@@ -254,6 +265,14 @@ static zb_mapping_t s_map[] = {
     MAP("qboh",                           EP_ENERGY_BH_DHW,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
     MAP("target_room1_temperature",       EP_ROOM_SETPOINT,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
     MAP("heating_limit_day",              EP_HEATING_LIMIT,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    /* orari ACS: stessi nomi di dhw_sched.c (s_names), EP38 + indice */
+#define MAP_SCHED(i, n)     MAP((n), EP_DHW_SCHED_FIRST + (i), ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, K_FLOAT, 0)
+    MAP_SCHED(0, "dhw_sched_wd_1_start"), MAP_SCHED(1,  "dhw_sched_wd_1_end"),
+    MAP_SCHED(2, "dhw_sched_wd_2_start"), MAP_SCHED(3,  "dhw_sched_wd_2_end"),
+    MAP_SCHED(4, "dhw_sched_wd_3_start"), MAP_SCHED(5,  "dhw_sched_wd_3_end"),
+    MAP_SCHED(6, "dhw_sched_we_1_start"), MAP_SCHED(7,  "dhw_sched_we_1_end"),
+    MAP_SCHED(8, "dhw_sched_we_2_start"), MAP_SCHED(9,  "dhw_sched_we_2_end"),
+    MAP_SCHED(10, "dhw_sched_we_3_start"), MAP_SCHED(11, "dhw_sched_we_3_end"),
 };
 #define MAP_COUNT (sizeof(s_map) / sizeof(s_map[0]))
 
@@ -715,6 +734,30 @@ static void add_dhw_setpoint_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, cha
     register_ep(ep_list, cl, ep, 0x000D /* come ConsoleZ906 */, "Analog Output -> setpoint ACS");
 }
 
+/* EP38..49: orari ACS, Analog Output in ore (0-24, passo 15 min) */
+static void add_dhw_sched_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, char *description)
+{
+    esp_zb_cluster_list_t *cl = new_cluster_list();
+
+    esp_zb_analog_output_cluster_cfg_t ao_cfg = {
+        .out_of_service = false, .present_value = 0.0f, .status_flags = 0,
+    };
+    esp_zb_attribute_list_t *ao = esp_zb_analog_output_cluster_create(&ao_cfg);
+    static float    min_v = 0.0f, max_v = 24.0f, step = 0.25f;
+    static uint16_t units = BACNET_UNIT_HOURS;
+    add_opt_attr(esp_zb_analog_output_cluster_add_attr, ao, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_MIN_PRESENT_VALUE_ID, &min_v, ep);
+    add_opt_attr(esp_zb_analog_output_cluster_add_attr, ao, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_MAX_PRESENT_VALUE_ID, &max_v, ep);
+    add_opt_attr(esp_zb_analog_output_cluster_add_attr, ao, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_RESOLUTION_ID,        &step,  ep);
+    add_opt_attr(esp_zb_analog_output_cluster_add_attr, ao, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_ENGINEERING_UNITS_ID, &units, ep);
+    add_opt_attr(esp_zb_analog_output_cluster_add_attr, ao, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_DESCRIPTION_ID,       description, ep);
+    esp_zb_cluster_list_add_analog_output_cluster(cl, ao, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    /* CLIENT role come negli altri Analog Output (esp-idf#15962) */
+    esp_zb_cluster_list_add_analog_output_cluster(cl,
+        esp_zb_analog_output_cluster_create(&ao_cfg), ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
+
+    register_ep(ep_list, cl, ep, 0x000D, "Analog Output -> orario ACS");
+}
+
 /* EP5: Temperature Measurement -> tdhw1 */
 /* Temperature Measurement: min/max in centesimi di grado */
 static void add_temp_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, int16_t min_c, int16_t max_c,
@@ -875,6 +918,15 @@ static void create_endpoints(esp_zb_ep_list_t *ep_list)
     add_analog_input_endpoint(ep_list, EP_ROOM_SETPOINT,  d_troom,  &u_degc, &res_01);
     add_analog_input_endpoint(ep_list, EP_HEATING_LIMIT,  d_hlim,   &u_degc, &res_01);
 
+    /* Orari ACS (06/12/2026). Stringhe ZCL: primo byte = lunghezza. */
+    static char d_sched[DHW_SCHED_SLOTS][32];
+    for (int i = 0; i < DHW_SCHED_SLOTS; i++) {
+        int n = snprintf(d_sched[i] + 1, sizeof(d_sched[i]) - 1, "ACS %s F%d %s",
+                         i < 6 ? "feriali" : "festivi", (i % 6) / 2 + 1, i % 2 ? "fine" : "inizio");
+        d_sched[i][0] = (char)n;
+        add_dhw_sched_endpoint(ep_list, EP_DHW_SCHED_FIRST + i, d_sched[i]);
+    }
+
     add_virtual_switch_endpoint(ep_list, BLE_SWITCH_EP,     "aggiornamento BLE",        false);
     add_virtual_switch_endpoint(ep_list, PROG_SWITCH_EP,    "modalita' programmazione", false);
     add_virtual_switch_endpoint(ep_list, FACTORY_SWITCH_EP, "factory reset Zigbee",     false);
@@ -972,7 +1024,11 @@ static esp_err_t handle_analog_output(const esp_zb_zcl_set_attr_value_message_t 
     if (msg->attribute.id != ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID) return ESP_OK;
 
     float value = *(float *)msg->attribute.data.value;
-    if (value < DHW_SETPOINT_MIN || value > DHW_SETPOINT_MAX) {
+    if (IS_DHW_SCHED_EP(msg->info.dst_endpoint)) {
+        if (value < 0.0f || value > 24.0f) {
+            return ESP_OK;   /* fuori limiti: ignorato */
+        }
+    } else if (value < DHW_SETPOINT_MIN || value > DHW_SETPOINT_MAX) {
         return ESP_OK;   /* fuori limiti: ignorato (HA non lo permette comunque) */
     }
     queue_ha_command(msg->info.dst_endpoint, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, value);
