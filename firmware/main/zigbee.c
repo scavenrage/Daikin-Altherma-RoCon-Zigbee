@@ -570,12 +570,17 @@ static esp_err_t handle_read_attr_resp(const esp_zb_zcl_cmd_read_attr_resp_messa
     return ESP_OK;
 }
 
+static void report_virtual_switches(void);
+
 static void reporting_ready_cb(uint8_t param)
 {
     (void)param;
     s_reporting_ready = true;
     mark_all_dirty();
     ESP_LOGI(TAG, "Reporting e binding verso il coordinator pronti");
+    /* Stato reale degli interruttori virtuali EP20-23 (dopo un riavvio HA mostrava l'ultimo).
+     * Solo qui: il report singolo esige il reporting configurato (setup_reporting). */
+    report_virtual_switches();
 
     /* primo controllo dell'orologio RoCon poco dopo l'avvio (una sola volta:
      * dopo, la catena di alarm giornaliera si mantiene da sola) */
@@ -585,24 +590,44 @@ static void reporting_ready_cb(uint8_t param)
     }
 }
 
-/* Configura il reporting in locale
- * e fa il bind di ogni cluster verso l'endpoint 1 del coordinator.
- * Ogni endpoint ha un solo cluster mappato, quindi una voce = un bind. */
-static void setup_reporting(const esp_zb_ieee_addr_t coord_ieee)
+/* Configura il reporting in locale e fa il bind di ogni cluster verso l'endpoint 1
+ * del coordinator. Ogni endpoint ha un solo cluster mappato, quindi una voce = un bind.
+ *
+ * Le richieste partono a gruppi di SETUP_BATCH ogni SETUP_GAP_MS: tutte insieme (quasi 100
+ * pacchetti verso se stesso) EP22-23 restavano senza reporting e il loro report singolo
+ * falliva (06/12/2026). Il valore restituito da esp_zb_zcl_config_report_cmd_req non e'
+ * usato: 0xFF compariva anche per voci poi funzionanti (EP20-23), quindi non e' affidabile.
+ *
+ * Voci: prima s_map, poi gli interruttori virtuali EP20-23 (non in s_map, ma senza reporting
+ * configurato esp_zb_zcl_report_attr_cmd_req fallisce: lib 2.0.5, zcl_report_attr_cmd_req
+ * esce se zcl_reporting_info_find non trova l'attributo, e HA resta sullo stato vecchio). */
+#define SETUP_BATCH   4
+#define SETUP_GAP_MS  100
+
+static const uint8_t s_virt_eps[] = { BLE_SWITCH_EP, PROG_SWITCH_EP, FACTORY_SWITCH_EP, LOG_SWITCH_EP };
+#define SETUP_ITEMS   (MAP_COUNT + sizeof(s_virt_eps))
+
+static esp_zb_ieee_addr_t s_setup_coord;
+static size_t             s_setup_next;
+
+static void setup_one(size_t idx, uint16_t own_addr)
 {
-    uint16_t own_addr = esp_zb_get_short_address();
     static uint8_t bool_change  = 1;
     static int16_t temp_change  = 10;    /* 0,1 gradi */
     static float   float_change = 0.1f;
 
-    for (size_t i = 0; i < MAP_COUNT; i++) {
-        const zb_mapping_t *m = &s_map[i];
+    uint8_t  ep;
+    uint16_t cluster;
+    esp_zb_zcl_config_report_record_t rec = {0};
+    rec.direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND;
+    rec.min_interval = 0;
+    rec.max_interval = 300;
 
-        esp_zb_zcl_config_report_record_t rec = {0};
-        rec.direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND;
-        rec.attributeID  = m->attr;
-        rec.min_interval = 0;
-        rec.max_interval = 300;
+    if (idx < MAP_COUNT) {
+        const zb_mapping_t *m = &s_map[idx];
+        ep      = m->ep;
+        cluster = m->cluster;
+        rec.attributeID = m->attr;
         switch (m->kind) {
         case K_ONOFF:
         case K_MODE_IS:
@@ -619,29 +644,60 @@ static void setup_reporting(const esp_zb_ieee_addr_t coord_ieee)
             rec.reportable_change = &float_change;
             break;
         }
-
-        esp_zb_zcl_config_report_cmd_t cfg = {0};
-        cfg.address_mode                        = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-        cfg.zcl_basic_cmd.dst_addr_u.addr_short = own_addr;
-        cfg.zcl_basic_cmd.src_endpoint          = m->ep;
-        cfg.zcl_basic_cmd.dst_endpoint          = m->ep;
-        cfg.clusterID     = m->cluster;
-        cfg.record_number = 1;
-        cfg.record_field  = &rec;
-        esp_zb_zcl_config_report_cmd_req(&cfg);
-
-        esp_zb_zdo_bind_req_param_t bind = {0};
-        bind.cluster_id    = m->cluster;
-        bind.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
-        bind.dst_endp      = 1;
-        bind.req_dst_addr  = own_addr;
-        bind.src_endp      = m->ep;
-        esp_zb_ieee_address_by_short(own_addr, bind.src_address);
-        memcpy(bind.dst_address_u.addr_long, coord_ieee, sizeof(esp_zb_ieee_addr_t));
-        esp_zb_zdo_device_bind_req(&bind, NULL, NULL);
+    } else {
+        ep      = s_virt_eps[idx - MAP_COUNT];
+        cluster = ESP_ZB_ZCL_CLUSTER_ID_ON_OFF;
+        rec.attributeID       = ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID;
+        rec.attrType          = ESP_ZB_ZCL_ATTR_TYPE_BOOL;
+        rec.reportable_change = &bool_change;
     }
 
+    esp_zb_zcl_config_report_cmd_t cfg = {0};
+    cfg.address_mode                        = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    cfg.zcl_basic_cmd.dst_addr_u.addr_short = own_addr;
+    cfg.zcl_basic_cmd.src_endpoint          = ep;
+    cfg.zcl_basic_cmd.dst_endpoint          = ep;
+    cfg.clusterID     = cluster;
+    cfg.record_number = 1;
+    cfg.record_field  = &rec;
+    esp_zb_zcl_config_report_cmd_req(&cfg);
+
+    esp_zb_zdo_bind_req_param_t bind = {0};
+    bind.cluster_id    = cluster;
+    bind.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
+    bind.dst_endp      = 1;
+    bind.req_dst_addr  = own_addr;
+    bind.src_endp      = ep;
+    esp_zb_ieee_address_by_short(own_addr, bind.src_address);
+    memcpy(bind.dst_address_u.addr_long, s_setup_coord, sizeof(esp_zb_ieee_addr_t));
+    esp_zb_zdo_device_bind_req(&bind, NULL, NULL);
+}
+
+static void setup_reporting_step(uint8_t param)
+{
+    (void)param;
+    if (!s_zigbee_ready) {
+        return;   /* connessione persa: al prossimo "Coordinator raggiungibile" si riparte */
+    }
+    uint16_t own_addr = esp_zb_get_short_address();
+    for (int n = 0; n < SETUP_BATCH && s_setup_next < SETUP_ITEMS; n++) {
+        setup_one(s_setup_next++, own_addr);
+    }
+    if (s_setup_next < SETUP_ITEMS) {
+        esp_zb_scheduler_alarm(setup_reporting_step, 0, SETUP_GAP_MS);
+        return;
+    }
+    ESP_LOGI(TAG, "Reporting configurato: %u voci", (unsigned)SETUP_ITEMS);
     esp_zb_scheduler_alarm(reporting_ready_cb, 0, 500);
+}
+
+static void setup_reporting(const esp_zb_ieee_addr_t coord_ieee)
+{
+    esp_zb_scheduler_alarm_cancel(setup_reporting_step, 0);   /* una sola catena */
+    esp_zb_scheduler_alarm_cancel(reporting_ready_cb, 0);
+    memcpy(s_setup_coord, coord_ieee, sizeof(esp_zb_ieee_addr_t));
+    s_setup_next = 0;
+    setup_reporting_step(0);
 }
 
 /* ── Costruzione endpoint ─────────────────────────────────────────────── */
@@ -950,7 +1006,7 @@ static void log_switch_task(void *pv)
 
 /* Report singolo On/Off degli EP virtuali verso il coordinator (0x0000, endpoint 1 di ZHA):
  * senza, dopo un riavvio HA continua a mostrare l'ultimo valore (es. EP20 ON dopo
- * l'aggiornamento BLE). Chiamato dalla callback del ping (contesto Zigbee): niente lock. */
+ * l'aggiornamento BLE). Chiamato da reporting_ready_cb (contesto Zigbee): niente lock. */
 static void report_virtual_switches(void)
 {
     static const uint8_t eps[] = { BLE_SWITCH_EP, PROG_SWITCH_EP, FACTORY_SWITCH_EP, LOG_SWITCH_EP };
@@ -1159,9 +1215,7 @@ static void coordinator_ping_result(esp_zb_zdp_status_t zdo_status,
              * corrente, e senza questo HA riceveva per un attimo 0.0 (temperatura,
              * pressione) dopo ogni riavvio. Il report vero parte da reporting_ready_cb. */
             push_dirty();
-            setup_reporting(resp->ieee_addr);
-            /* Stato reale degli interruttori virtuali EP20-23 (dopo un riavvio HA mostrava l'ultimo). */
-            report_virtual_switches();
+            setup_reporting(resp->ieee_addr);   /* report di EP20-23 in reporting_ready_cb */
         }
 
         /* Ogni keepalive riuscito (5 min): reinvia tutto, HA resta allineato. */

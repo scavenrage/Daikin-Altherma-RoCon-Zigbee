@@ -13,6 +13,14 @@ All notable changes to this project will be documented in this file.
   not in the reference projects: they were found by sniffing the bus while changing the
   program from the panel. The device must be removed and added again in ZHA to see the new
   endpoints
+- **Fix:** after a restart of the bridge, Home Assistant could keep showing an old state for
+  the maintenance switches (for example LOG off while the Bluetooth log was on). The one-shot
+  state report of EP20–23 failed (`ESP_FAIL`): in esp-zigbee-lib 2.0.5 a one-shot report is
+  refused when the attribute has no reporting configuration, and EP20–23 had none. Now the
+  firmware configures reporting and binding for EP20–23 too, sends the configuration requests
+  in groups of 4 every 100 ms (sent all at once, the last ones were lost: EP22–23 still
+  failed) and sends the state report only once the configuration is done. Tested on hardware
+  on 06/12: the four reports succeed
 - The bus sniffer (`SNIFF_MODE_ENABLED`) prints with the log system, so its lines also reach
   the live log over Bluetooth (LOG switch)
 - **Docs:** README section on the DHW time program and its CAN frames
