@@ -3,6 +3,7 @@
 Firmware: firmware/main/zigbee.c. Analog Output / Analog Input / Binary Input prendono il nome
 dall'attributo description; i sensori di temperatura (cluster Temperature Measurement) non
 hanno description, quindi il nome lo dà questa quirk. Endpoint 20-23: interruttori virtuali.
+Endpoint 50: Standby della RoCon (per i periodi di assenza).
 Firme QuirkBuilder.change_entity_metadata verificate su zha-device-handlers dev (26/11/2026).
 """
 
@@ -95,5 +96,9 @@ builder = _name_switch(builder, 20, "ble_update", "BLE")
 builder = _name_switch(builder, 21, "programming_mode", "PROG")
 builder = _name_switch(builder, 22, "zigbee_factory_reset", "RESCRED")
 builder = _name_switch(builder, 23, "ble_log", "LOG")
+
+# EP50 = Standby: ON mette la RoCon in standby (resta solo l'antigelo, manuale p. 48),
+# OFF rimette il modo operativo di prima (riscaldamento se il bridge non l'ha ancora letto).
+builder = _name_switch(builder, 50, "standby", "Standby")
 
 builder.add_to_registry()

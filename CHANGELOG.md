@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## 2026-12-10
+
+- **New: Standby switch (EP50).** On puts the RoCon in Standby (operating mode 1, only frost
+  protection active), off restores the operating mode read before (Heating if none was read).
+  Meant for periods away from home, for example from a Home Assistant automation. The
+  operating mode (`operating_mode`) is added to the curated writable parameters. The quirk
+  names the switch "Standby". The device must be removed and added again in ZHA to see the
+  new endpoint
+- Tested on hardware on 10/12: on wrote operating mode 1 and the RoCon answered 1, off wrote 3
+  (the mode read before) and the RoCon answered 3
+- **Known:** when ZHA "Reconfigure" is pressed, some bind requests from ZHA fail (OnOff,
+  AnalogOutput, AnalogInput, BinaryInput); reporting configuration succeeds. Values still
+  reach Home Assistant, because the bridge sends its reports to the coordinator address.
+  Cause not verified (probably a full binding table)
+- Binaries rebuilt from this source
+
+---
+
 ## 2026-12-06
 
 - **New: DHW time program from Home Assistant (EP38–49).** Start and end of the three DHW

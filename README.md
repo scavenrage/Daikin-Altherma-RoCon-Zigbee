@@ -17,7 +17,8 @@ clock in sync with Home Assistant.
   produced energy (heating, DHW, total), backup-heater energy (heating, DHW),
   DHW hysteresis, heating curve slope, mixer-circuit flow offset, room temperature set value,
   heating limit.
-- **Writable from Home Assistant**: "1x hot water" (one-shot DHW boost), the three DHW
+- **Writable from Home Assistant**: "1x hot water" (one-shot DHW boost), **Standby** (for
+  periods away from home: only frost protection stays on), the three DHW
   setpoints (35–70 °C, 0.5 °C steps) and the **DHW time program** (start and end of the three
   cycles, one set for weekdays and one for the weekend, 15-minute steps). The time program
   commands are not documented by the projects listed in [Credits](#credits): they were captured
@@ -178,6 +179,7 @@ Manufacturer `Scavenrage`, model `AlthermaBridge`, router. Joins a network on an
 | 37 | Analog Input | `heating_limit_day` | Heating limit, day (°C): summer switch-off |
 | 38–43 | Analog Output | DHW program, Mon–Fri | Numbers "ACS feriali F1/F2/F3 inizio/fine" (h, 0–24) |
 | 44–49 | Analog Output | DHW program, Sat–Sun | Numbers "ACS festivi F1/F2/F3 inizio/fine" (h, 0–24) |
+| 50 | On/Off | `operating_mode` = 1 | Switch "Standby" (see below) |
 
 EP1 also has a **Time** cluster client, used to read the local time from the coordinator for
 the clock sync. Analog Output, Analog Input and Binary Input entities take their name from the
@@ -214,6 +216,16 @@ Checked in the RoCon installer manual (FA ROTEX RoCon HP 01/2016):
   RoCon U1 room station.
 
 The three DHW setpoints are the three switching cycles of the RoCon DHW time program.
+
+**Standby (EP50).** On writes operating mode 1 (Standby) to the RoCon; off writes back the
+last operating mode read from the bus before the standby (Heating if none was read yet). The
+switch also follows the RoCon: it shows on when Standby is selected on the panel. In Standby
+heating and DHW are off and only frost protection stays active (RoCon manual p. 48: pumps on
+below [T-Frost Protect], heating when a flow, tank or room sensor drops below 7 °C / 5 °C,
+p. 24–25). Frost protection is missing if [T-Frost Protect] is set to Off, or while an energy
+supplier blocks the heat pump (HT/NT or SMART GRID, p. 25). The tank is cold after a long
+Standby: switch it off a few hours before coming back. The operating mode write
+(`30 00 FA 01 12 VV 00`) is the select of the Trunks1982 project.
 
 **DHW time program (EP38–49).** Each cycle has a start and an end, in hours with 15-minute
 steps (6.25 = 06:15, 24 = 24:00). The RoCon has a program for every day of the week; the

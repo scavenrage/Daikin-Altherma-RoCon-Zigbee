@@ -30,6 +30,9 @@ static const char *const s_curated_writable[] = {
     "system_date_year",
     "system_time_hour",
     "system_time_minute",
+    /* modo operativo (FA 01 12, select scrivibile in Trunks1982): usato solo da EP50
+     * Standby, che scrive 1 (standby) o il modo letto prima dal bus */
+    "operating_mode",
 };
 #define CURATED_WRITABLE_COUNT (sizeof(s_curated_writable) / sizeof(s_curated_writable[0]))
 

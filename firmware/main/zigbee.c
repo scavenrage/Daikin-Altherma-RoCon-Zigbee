@@ -107,6 +107,13 @@ static const char *TAG = "zigbee";
 #define EP_DHW_SCHED_FIRST 38
 #define EP_DHW_SCHED_LAST  (EP_DHW_SCHED_FIRST + DHW_SCHED_SLOTS - 1)
 #define IS_DHW_SCHED_EP(ep) ((ep) >= EP_DHW_SCHED_FIRST && (ep) <= EP_DHW_SCHED_LAST)
+/* Standby (10/12/2026): On/Off acceso quando operating_mode = 1 (standby). Acceso da HA
+ * scrive 1, spento rimette l'ultimo modo non standby letto dal bus (riscaldamento se non
+ * ancora letto). Per i periodi di assenza: in standby resta solo l'antigelo (manuale RoCon
+ * HP p. 48). */
+#define EP_STANDBY         50
+#define OPMODE_STANDBY     1
+#define OPMODE_HEATING     3
 
 /* Interruttori virtuali di manutenzione (On/Off) */
 #define BLE_SWITCH_EP      20  /* riavvia in modalita' aggiornamento BLE              */
@@ -255,6 +262,7 @@ static zb_mapping_t s_map[] = {
     /* operating_mode (Trunks1982): 1 standby, 3 riscaldamento, 4 riduzione,
      * 5 estate, 0x11 (17) raffrescamento, 0x0B (11) automatico 1, 0x0C (12) automatico 2 */
     MAP("operating_mode",                 EP_OPERATING_MODE, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
+    MAP("operating_mode",                 EP_STANDBY,        ESP_ZB_ZCL_CLUSTER_ID_ON_OFF,           ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID,               K_MODE_IS, OPMODE_STANDBY),
     MAP("hp_hyst_tdhw",                   EP_DHW_HYST,       ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
     MAP("heating_curve",                  EP_HEATING_CURVE,  ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
     MAP("supply_temperature_adjustment_heating", EP_FLOW_ADJUST, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,     ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,  K_FLOAT, 0),
@@ -275,6 +283,9 @@ static zb_mapping_t s_map[] = {
 
 static bool              s_reporting_ready;
 static volatile uint32_t s_reports_sent;
+/* ultimo modo operativo diverso da standby letto dal bus: quello da rimettere
+ * quando HA spegne lo Standby (EP50) */
+static volatile uint8_t  s_resume_mode = OPMODE_HEATING;
 
 uint32_t zigbee_reports_sent(void)
 {
@@ -289,6 +300,12 @@ void zigbee_notify_rocon_value(const char *name, float value)
     }
     bool changed = false;
     TickType_t now = xTaskGetTickCount();
+    if (strcmp(name, "operating_mode") == 0) {
+        long mode = lroundf(value);
+        if (mode != OPMODE_STANDBY && mode > 0 && mode < 256) {
+            s_resume_mode = (uint8_t)mode;
+        }
+    }
     for (size_t i = 0; i < MAP_COUNT; i++) {
         zb_mapping_t *m = &s_map[i];
         if (strcmp(m->name, name) != 0) {
@@ -362,6 +379,10 @@ static void queue_ha_command(uint8_t ep, uint16_t cluster, float value)
             m->hold_until = 1;
         }
         rocon_write_t w = { .name = m->name, .value = value };
+        if (ep == EP_STANDBY) {
+            /* On -> standby; Off -> modo di prima. m->value resta 0/1 (stato dell'interruttore) */
+            w.value = value != 0.0f ? (float)OPMODE_STANDBY : (float)s_resume_mode;
+        }
         if (xQueueSend(s_write_q, &w, 0) != pdTRUE) {
             ESP_LOGW(TAG, "Coda comandi piena, %s scartato", m->name);
         }
@@ -761,6 +782,16 @@ static void add_dhw_switch_endpoint(esp_zb_ep_list_t *ep_list)
     register_ep(ep_list, cl, EP_DHW_SWITCH, ESP_ZB_HA_ON_OFF_OUTPUT_DEVICE_ID, "On/Off -> 1_dhw");
 }
 
+/* EP50: On/Off -> standby (operating_mode = 1), solo SERVER come EP1 */
+static void add_standby_endpoint(esp_zb_ep_list_t *ep_list)
+{
+    esp_zb_cluster_list_t *cl = new_cluster_list();
+    esp_zb_on_off_cluster_cfg_t oo = { .on_off = 0 };
+    esp_zb_cluster_list_add_on_off_cluster(cl,
+        esp_zb_on_off_cluster_create(&oo), ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    register_ep(ep_list, cl, EP_STANDBY, ESP_ZB_HA_ON_OFF_OUTPUT_DEVICE_ID, "On/Off -> standby");
+}
+
 /* EP2..4: Analog Output -> entita' "Numero" in HA.
  * description = nome dell'entita', engineering_units = gradi C. */
 static void add_dhw_setpoint_endpoint(esp_zb_ep_list_t *ep_list, uint8_t ep, char *description)
@@ -980,6 +1011,8 @@ static void create_endpoints(esp_zb_ep_list_t *ep_list)
         add_dhw_sched_endpoint(ep_list, EP_DHW_SCHED_FIRST + i, d_sched[i]);
     }
 
+    add_standby_endpoint(ep_list);
+
     add_virtual_switch_endpoint(ep_list, BLE_SWITCH_EP,     "aggiornamento BLE",        false);
     add_virtual_switch_endpoint(ep_list, PROG_SWITCH_EP,    "modalita' programmazione", false);
     add_virtual_switch_endpoint(ep_list, FACTORY_SWITCH_EP, "factory reset Zigbee",     false);
@@ -1065,10 +1098,10 @@ static esp_err_t handle_on_off(const esp_zb_zcl_set_attr_value_message_t *msg)
     if (msg->attribute.id != ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID) return ESP_OK;
     if (msg->attribute.data.type != ESP_ZB_ZCL_ATTR_TYPE_BOOL) return ESP_OK;
     if (IS_VIRTUAL_EP(msg->info.dst_endpoint)) return handle_virtual_switch(msg);
-    if (msg->info.dst_endpoint != EP_DHW_SWITCH) return ESP_OK;
+    if (msg->info.dst_endpoint != EP_DHW_SWITCH && msg->info.dst_endpoint != EP_STANDBY) return ESP_OK;
 
     bool state = *(bool *)msg->attribute.data.value;
-    queue_ha_command(EP_DHW_SWITCH, ESP_ZB_ZCL_CLUSTER_ID_ON_OFF, state ? 1.0f : 0.0f);
+    queue_ha_command(msg->info.dst_endpoint, ESP_ZB_ZCL_CLUSTER_ID_ON_OFF, state ? 1.0f : 0.0f);
     return ESP_OK;
 }
 
